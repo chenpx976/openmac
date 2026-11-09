@@ -151,12 +151,23 @@ struct LiveNotification: Codable {
     var sent = false
     var retryAt = Date.distantPast
     var markdown: Bool? = nil
+    var messageKeys: [String]? = nil
+    var batchId: String? = nil
+    var partIndex: Int? = nil
+    var partCount: Int? = nil
+    var createdAt: Date? = Date()
+    var attempts: Int? = nil
+    var lastAttemptAt: Date? = nil
+    var sentAt: Date? = nil
+    var lastFailure: String? = nil
 }
 
 struct LiveState: Codable {
     var jobs = [LiveJob]()
     var outbox = [LiveNotification]()
     var cache = [String: String]()
+    // 与通知入队一起落盘；nil 表示旧版本，需要从已入队消息迁移。
+    var notifiedImages: Set<String>? = nil
 }
 
 /// actor 串行保护状态。网络请求期间允许接收新消息，写盘成功后才返回确认。
@@ -184,6 +195,13 @@ actor LivePipeline {
             config = try configuration ?? LiveConfiguration.load()
             if FileManager.default.fileExists(atPath: file.path) {
                 state = try JSONDecoder().decode(LiveState.self, from: Data(contentsOf: file))
+            }
+            if state.notifiedImages == nil {
+                let legacy = state
+                state.notifiedImages = Set(legacy.jobs.filter { $0.notified && $0.notify != false }
+                    .flatMap { Self.imageNotificationBlocks($0, cache: legacy.cache).map(\.key) })
+                try JSONEncoder().encode(state).write(to: file, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
             }
         } catch {
             startupError = "无法读取本地配置或队列：\(error.localizedDescription)"
@@ -289,6 +307,45 @@ actor LivePipeline {
         return "speech-v\(speechVersion):\(SpeechTranscriber.engineName):\(hash)"
     }
 
+    /// 页面回显只读取现有结果，不能借用会迁移缓存、重新入队的导出接口。
+    func transcripts(_ request: TranscriptQuery) throws -> [TranscriptResult] {
+        if let startupError { throw APIRequestError.internalError(startupError) }
+        guard [request.appId, request.aliveId, request.roomId].allSatisfy({ !$0.isEmpty && $0.count <= 1000 }),
+              request.commentIds.count <= 100,
+              request.commentIds.allSatisfy({ !$0.isEmpty && $0.count < 256 }) else {
+            throw APIRequestError.badRequest("转写查询参数无效，每次最多查询 100 条")
+        }
+        let room = "\(request.appId):\(request.aliveId):\(request.roomId)"
+        let wanted = Set(request.commentIds)
+        let jobs = Dictionary(uniqueKeysWithValues: state.jobs.filter {
+            $0.room == room && $0.message.content_type == 3 && wanted.contains($0.message.comment_id)
+        }.map { ($0.message.comment_id, $0) })
+        var visited = Set<String>()
+        return request.commentIds.filter { visited.insert($0).inserted }.map { id in
+            guard let job = jobs[id] else { return TranscriptResult(commentId: id, status: .missing) }
+            guard job.result != nil else { return TranscriptResult(commentId: id, status: .pending) }
+            if let error = job.error { return TranscriptResult(commentId: id, status: .failed, error: error) }
+            let speech = speechText(job)
+            guard !speech.isEmpty else {
+                return TranscriptResult(commentId: id, status: .failed, error: "暂无有效转写，请重新识别")
+            }
+            return TranscriptResult(commentId: id, status: .completed, text: speech)
+        }
+    }
+
+    /// 页面回显和 Markdown 共用语音正文，不混入附带课件的 OCR。
+    private func speechText(_ job: LiveJob) -> String {
+        var text: String?
+        if let raw = job.message.more_info?["url"]?.string, let url = try? Self.mediaURL(raw), let profile = job.speechProfile {
+            let identity = job.mediaFiles?[url.absoluteString] ?? url.absoluteString
+            text = state.cache["\(profile):\(identity)"]
+        }
+        if text == nil, let result = job.result, let start = result.range(of: "【语音转写】\n") {
+            text = String(result[start.upperBound...]).components(separatedBy: "\n\n【关联课件 OCR】").first
+        }
+        return SpeechTextLayout.paragraphs(text ?? "")
+    }
+
     func markdownExport(_ request: MarkdownExportRequest) throws -> MarkdownExportState {
         if let startupError { throw APIRequestError.internalError(startupError) }
         guard [request.appId, request.aliveId, request.roomId, request.title].allSatisfy({ !$0.isEmpty && $0.count <= 1000 }),
@@ -329,24 +386,72 @@ actor LivePipeline {
         if completed == ids.count {
             let clean = { (text: String) in text.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ") }
             let format = DateFormatter()
-            format.dateFormat = "yyyy-MM-dd HH:mm:ss"
-            var sections = ["# \(clean(request.title))", "已处理消息：\(ids.count) · 处理失败：\(failed)"]
+            format.dateFormat = "HH:mm:ss"
+            if let first = jobs.first, let last = jobs.last,
+               !Calendar.current.isDate(Date(timeIntervalSince1970: first.message.created_timestamp),
+                                        inSameDayAs: Date(timeIntervalSince1970: last.message.created_timestamp)) {
+                format.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            }
+            var sections = [String]()
             for job in jobs {
                 let message = job.message
                 let time = format.string(from: Date(timeIntervalSince1970: message.created_timestamp))
-                let name = clean(message.comment_name ?? message.wx_nickname ?? "发送者")
-                var section = "## \(time) · \(name)\n\n"
+                var section = "## \(time)\n\n"
                 if let error = job.error {
-                    section += "> 处理失败：\(clean(error))\n\n消息 ID：\(message.comment_id)"
+                    section += "> 处理失败：\(clean(error))"
+                } else if message.content_type == 3 {
+                    section += speechText(job)
                 } else {
-                    // 结果首行是推送用的时间和发送者，Markdown 使用完整年份的标题。
-                    section += (job.result ?? "").split(separator: "\n", omittingEmptySubsequences: false).dropFirst().joined(separator: "\n")
+                    // 去掉内部推送标题和图片类型标签，保留原始正文。
+                    var body = (job.result ?? "").split(separator: "\n", omittingEmptySubsequences: false).dropFirst().joined(separator: "\n")
+                    if message.content_type == 2 {
+                        let marker = "【图片 OCR】\n"
+                        if body.hasPrefix(marker) { body.removeFirst(marker.count) }
+                        body = body.replacingOccurrences(of: "\n\n" + marker, with: "\n\n")
+                    }
+                    section += body
                 }
                 sections.append(section)
             }
             markdown = sections.joined(separator: "\n\n") + "\n"
         }
         return MarkdownExportState(total: ids.count, completed: completed, failed: failed, missing: missing, markdown: markdown)
+    }
+
+    private enum NotificationSource {
+        case live(messageKeys: [String])
+        case markdown(exportId: UUID)
+    }
+
+    private static func notificationTime(_ date: Date) -> String {
+        let format = DateFormatter()
+        format.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return format.string(from: date)
+    }
+
+    /// 所有 Bark 通知统一在这里生成标题、分段和追踪信息。
+    private static func makeNotifications(body: String, time: Date, source: NotificationSource) -> [LiveNotification] {
+        guard !body.isEmpty else { return [] }
+        let parts = chunks(body, limit: 1000)
+        let title = notificationTime(time)
+        let batchId: String
+        let markdown: Bool
+        let messageKeys: [String]?
+        switch source {
+        case .live(let keys):
+            batchId = UUID().uuidString
+            markdown = false
+            messageKeys = keys
+        case .markdown(let exportId):
+            batchId = exportId.uuidString
+            markdown = true
+            messageKeys = nil
+        }
+        return parts.enumerated().map { index, part in
+            LiveNotification(id: markdown ? "markdown:\(batchId):\(index)" : UUID().uuidString,
+                title: title, body: part, markdown: markdown,
+                messageKeys: messageKeys, batchId: batchId, partIndex: index + 1, partCount: parts.count)
+        }
     }
 
     /// 使用导出操作 ID 去重；持久化后交由原有 Bark 队列发送及重试。
@@ -359,17 +464,13 @@ actor LivePipeline {
         guard config?.barkURL.isEmpty == false else {
             throw APIRequestError.badRequest("请先在消息转发设置中配置 Bark 地址")
         }
-        let parts = Self.chunks(request.markdown, limit: 1000)
+        let notifications = Self.makeNotifications(body: request.markdown, time: Date(), source: .markdown(exportId: request.id))
         let prefix = "markdown:\(request.id.uuidString):"
-        if state.outbox.contains(where: { $0.id.hasPrefix(prefix) }) { return parts.count }
+        if state.outbox.contains(where: { $0.id.hasPrefix(prefix) }) { return notifications.count }
         try transaction { next in
-            for (index, body) in parts.enumerated() {
-                let title = String(request.title.prefix(60)) + " · Markdown" +
-                    (parts.count > 1 ? " (\(index + 1)/\(parts.count))" : "")
-                next.outbox.append(LiveNotification(id: prefix + String(index), title: title, body: body, markdown: true))
-            }
+            next.outbox.append(contentsOf: notifications)
         }
-        return parts.count
+        return notifications.count
     }
 
     func statusText() -> String {
@@ -567,25 +668,84 @@ actor LivePipeline {
         return result
     }
 
+    private struct ImageNotificationBlock {
+        let key: String
+        let text: String
+    }
+
+    /// 用确切的缓存 OCR 块定位图片正文，不按关键词截断语音或删除普通文字。
+    private static func imageNotificationBlocks(_ job: LiveJob, cache: [String: String]) -> [ImageNotificationBlock] {
+        guard job.error == nil, let result = job.result else { return [] }
+        let urls: [URL]
+        switch job.message.content_type {
+        case 2: urls = (try? imageURLs(job.message.org_msg_content)) ?? []
+        case 3:
+            guard let raw = job.message.more_info?["target_ppt"]?["pic_url"]?.string,
+                  let url = try? mediaURL(raw) else { return [] }
+            urls = [url]
+        default: return []
+        }
+        return urls.compactMap { url in
+            let identity = job.mediaFiles?[url.absoluteString] ?? url.absoluteString
+            guard let ocr = cache["ocr-zh-v2:\(identity)"], !ocr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            let text = job.message.content_type == 3
+                ? "【关联课件 OCR】\n\(ocr)"
+                : "【图片 OCR】\n\(ocr)\n\(url.absoluteString)"
+            guard result.contains(text) else { return nil }
+            return ImageNotificationBlock(key: job.room + ":" + identity, text: text)
+        }
+    }
+
+    private static func notificationBody(_ job: LiveJob, cache: [String: String], seen: inout Set<String>) -> String? {
+        guard var body = job.result else { return nil }
+        let images = imageNotificationBlocks(job, cache: cache)
+        var removed = 0
+        for image in images {
+            if !seen.insert(image.key).inserted, let range = body.range(of: image.text, options: .backwards) {
+                body.removeSubrange(range)
+                removed += 1
+            }
+        }
+        if job.message.content_type == 2, !images.isEmpty, removed == images.count,
+           images.count == ((try? imageURLs(job.message.org_msg_content).count) ?? 0) { return nil }
+        // 时间放在通知标题中；正文不重复内部发送者标题或识别类型标签。
+        body = body.split(separator: "\n", omittingEmptySubsequences: false).dropFirst().joined(separator: "\n")
+        let marker = job.message.content_type == 3 ? "【语音转写】\n"
+            : job.message.content_type == 2 ? "【图片 OCR】\n" : ""
+        if !marker.isEmpty, body.hasPrefix(marker) { body.removeFirst(marker.count) }
+        if job.message.content_type == 2 {
+            body = body.replacingOccurrences(of: "\n\n【图片 OCR】\n", with: "\n\n")
+        } else if job.message.content_type == 3 {
+            body = body.replacingOccurrences(of: "\n\n【关联课件 OCR】\n", with: "\n\n")
+        }
+        return body.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private func enqueueNotifications() throws {
         let ready = state.jobs.filter { $0.result != nil && !$0.notified && $0.notify != false }
         guard !ready.isEmpty else { return }
         try transaction { next in
+            var seen = next.notifiedImages ?? []
             for room in Set(ready.map(\.room)).sorted() {
                 // 有失败重试中的较早消息时先等它，保持房间内的发送顺序。
                 let roomJobs = next.jobs.filter { $0.room == room && !$0.notified && $0.notify != false }
                     .sorted { $0.message.created_timestamp < $1.message.created_timestamp }
                 let messages = Array(roomJobs.prefix(while: { $0.result != nil }))
                 guard !messages.isEmpty else { continue }
-                let body = messages.compactMap(\.result).joined(separator: "\n\n——\n\n")
-                let parts = Self.chunks(body, limit: 1000)
-                for (index, part) in parts.enumerated() {
-                    let title = String(messages[0].title.prefix(60)) + (parts.count > 1 ? " (\(index + 1)/\(parts.count))" : "")
-                    next.outbox.append(LiveNotification(title: title, body: part))
+                let bodies = messages.compactMap { job -> (key: String, time: Date, body: String)? in
+                    guard let body = Self.notificationBody(job, cache: next.cache, seen: &seen) else { return nil }
+                    return (job.key, Date(timeIntervalSince1970: job.message.created_timestamp), body)
+                }
+                let body = bodies.map { bodies.count > 1 ? "\(Self.notificationTime($0.time))\n\n\($0.body)" : $0.body }
+                    .joined(separator: "\n\n——\n\n")
+                if let first = bodies.first {
+                    next.outbox.append(contentsOf: Self.makeNotifications(body: body, time: first.time,
+                        source: .live(messageKeys: bodies.map(\.key))))
                 }
                 let ids = Set(messages.map(\.key))
                 for index in next.jobs.indices where ids.contains(next.jobs[index].key) { next.jobs[index].notified = true }
             }
+            next.notifiedImages = seen
         }
     }
 
@@ -605,19 +765,30 @@ actor LivePipeline {
                 // 新版 Bark 渲染 Markdown，body 供旧版客户端回退；较小分段为两个字段预留载荷空间。
                 if notification.markdown == true { notificationPayload["markdown"] = notification.body }
                 request.httpBody = try JSONSerialization.data(withJSONObject: notificationPayload)
+                try transaction { next in
+                    if let index = next.outbox.firstIndex(where: { $0.id == notification.id }) {
+                        next.outbox[index].attempts = (next.outbox[index].attempts ?? 0) + 1
+                        next.outbox[index].lastAttemptAt = Date()
+                    }
+                }
                 let (data, response) = try await send(request)
                 let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any]
                 guard (response as? HTTPURLResponse)?.statusCode == 200, payload?["code"] as? Int == 200 else {
                     throw APIRequestError.internalError("Bark 未确认成功")
                 }
                 try transaction { next in
-                    if let index = next.outbox.firstIndex(where: { $0.id == notification.id }) { next.outbox[index].sent = true }
+                    if let index = next.outbox.firstIndex(where: { $0.id == notification.id }) {
+                        next.outbox[index].sent = true
+                        next.outbox[index].sentAt = Date()
+                        next.outbox[index].lastFailure = nil
+                    }
                 }
             } catch {
                 lastError = "Bark 推送失败，将在 30 秒后重试"
                 try transaction { next in
                     if let index = next.outbox.firstIndex(where: { $0.id == notification.id }) {
                         next.outbox[index].retryAt = Date().addingTimeInterval(30)
+                        next.outbox[index].lastFailure = error.localizedDescription
                     }
                 }
                 break

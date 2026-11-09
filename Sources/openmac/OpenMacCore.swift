@@ -254,6 +254,21 @@ struct MarkdownExportRequest: Codable {
     let commentIds: [String]
 }
 
+struct TranscriptQuery: Codable {
+    let appId: String
+    let aliveId: String
+    let roomId: String
+    let commentIds: [String]
+}
+
+struct TranscriptResult: Encodable, Equatable {
+    enum Status: String, Encodable { case missing, pending, completed, failed }
+    let commentId: String
+    let status: Status
+    var text: String? = nil
+    var error: String? = nil
+}
+
 struct MarkdownNotificationRequest: Codable {
     let id: UUID
     let title: String
@@ -279,6 +294,7 @@ struct APIResponseData: Encodable, Equatable {
     let list: [SearchResultItem]?
     let accepted: Int?
     let document: MarkdownExportState?
+    let transcripts: [TranscriptResult]?
 
     init(
         text: String? = nil,
@@ -290,7 +306,8 @@ struct APIResponseData: Encodable, Equatable {
         image: String? = nil,
         list: [SearchResultItem]? = nil,
         accepted: Int? = nil,
-        document: MarkdownExportState? = nil
+        document: MarkdownExportState? = nil,
+        transcripts: [TranscriptResult]? = nil
     ) {
         self.text = text
         self.lines = lines
@@ -302,6 +319,7 @@ struct APIResponseData: Encodable, Equatable {
         self.list = list
         self.accepted = accepted
         self.document = document
+        self.transcripts = transcripts
     }
 }
 
@@ -415,6 +433,11 @@ struct APIEndpoint: Identifiable, Equatable {
     }
 
     static let all: [APIEndpoint] = [
+        APIEndpoint(name: "读取语音转写", method: "POST", path: "/api/live/transcripts",
+                    summary: "按消息 ID 读取已有语音结果，不触发识别或推送。",
+                    requestDemo: #"{"appId":"app_example","aliveId":"source_example","roomId":"room_example","commentIds":["message_1"]}"#,
+                    postParameters: "提供来源和最多 100 个 commentIds。",
+                    responseFormat: "data.transcripts 包含 commentId、status 和可用时的 text/error；status 为 missing、pending、completed 或 failed。"),
         APIEndpoint(name: "导出 Markdown", method: "POST", path: "/api/live/export",
                     summary: "查询处理进度，完成后返回整理好的 Markdown。",
                     requestDemo: "{\"appId\":\"app_example\",\"aliveId\":\"l_example\",\"roomId\":\"room_example\",\"title\":\"消息记录\",\"commentIds\":[]}",

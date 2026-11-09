@@ -15,12 +15,24 @@ struct LiveSettingsView: View {
                 .font(.subheadline.weight(.semibold))
             Text("将文字、图片和音频发送到 OpenMac，处理后的消息可转发到 Bark。关闭窗口后服务继续运行。")
                 .font(.caption).foregroundStyle(.secondary)
-            SecureField("Bark 完整地址：https://api.day.app/设备Key", text: $config.barkURL)
-                .textFieldStyle(.roundedBorder)
-            TextField("识别术语（可选，用顿号分隔名称和专业词）", text: $speechPrompt, axis: .vertical)
-                .textFieldStyle(.roundedBorder).lineLimit(2...4)
-            Text("也会参考同房间的原始文字辅助识别名称，不直接替换正文。修改术语后重新导出会重新识别语音。")
-                .font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Bark 推送地址")
+                    .font(.subheadline.weight(.medium))
+                TextField("https://api.day.app/你的设备Key", text: $config.barkURL)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Bark 推送地址")
+                Text("填写 Bark App 中的完整推送地址，用于将消息发送到你的手机。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("语音识别术语（可选）")
+                    .font(.subheadline.weight(.medium))
+                TextField("用顿号分隔名称和专业词，例如：光模块、存储、算力", text: $speechPrompt, axis: .vertical)
+                    .textFieldStyle(.roundedBorder).lineLimit(2...4)
+                    .accessibilityLabel("语音识别术语")
+                Text("帮助识别名称和专业词，也会参考同房间的原始文字，不直接替换正文。修改后重新导出会重新识别语音。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             HStack {
                 Button("保存设置") {
                     Task {

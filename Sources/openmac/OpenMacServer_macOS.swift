@@ -462,6 +462,12 @@ private struct OpenMacRequestRouter {
                 catch { throw APIRequestError.badRequest("消息 JSON 格式无效") }
                 let accepted = try await LivePipeline.shared.ingest(batch, files: files)
                 data = APIResponseData(accepted: accepted)
+            case "/api/live/transcripts":
+                guard request.method == .post else { throw APIRequestError.methodNotAllowed("Use POST") }
+                let payload: TranscriptQuery
+                do { payload = try JSONDecoder().decode(TranscriptQuery.self, from: request.body) }
+                catch { throw APIRequestError.badRequest("转写查询 JSON 格式无效") }
+                data = APIResponseData(transcripts: try await LivePipeline.shared.transcripts(payload))
             case "/api/live/export":
                 guard request.method == .post else { throw APIRequestError.methodNotAllowed("Use POST") }
                 let payload: MarkdownExportRequest
