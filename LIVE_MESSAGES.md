@@ -130,6 +130,14 @@ xcodebuild -project openmac.xcodeproj -scheme openmac -configuration Debug CODE_
 
 测试覆盖持久化恢复、去重、转发确认与失败重试、通知分段、图片去重、HTTP 校验、multipart 二进制保真、上传落盘、中文 OCR、Markdown 导出与推送隔离，以及长音频停顿切分的逐采样完整性、每段独立超时、进程恢复、分段缓存断点续识别、提示变化失效和独立失败计数。测试使用模拟通知传输，不访问真实 Bark。
 
+Qwen 原生集成检查使用本地真实录音，可传入多条并按顺序拼接；需要已安装 Qwen 的应用，以及 Python 3 和 ffmpeg（仅用于开发检查，生产识别不依赖它们）：
+
+```sh
+python3 scripts/test-qwen-worker.py /path/to/audio-1.mp3 /path/to/audio-2.mp3
+```
+
+总时长超过 5 分钟时验证实际分段，最长 30 分钟。检查逐采样完整性、分段计划复用、真实识别结果非空以及同一 Qwen 辅助进程复用；转写与耗时保存在输出的私有临时目录。检查不向消息队列写入记录、不发送通知，也不代表文字经过人工校对。
+
 `Packages/WhisperRuntime` 是本地薄封装，按上游 SPM 示例引用官方 v1.9.2 XCFramework，并固定 SHA-256。运行时不依赖 Python 或 Homebrew 命令行程序。包内的 MP3 测试素材是 440Hz 合成音，不含用户音频。可用 `swift run --package-path Packages/WhisperRuntime whisper-benchmark MODEL PROMPT AUDIO [AUDIO...]` 测量单条识别时间，首次调用包含模型及 GPU 初始化。
 
 安装脚本为本机开发版本固定签名要求，避免重编译导致隐私授权丢失。对外发布应使用自己的 Developer ID 签名并公证。
