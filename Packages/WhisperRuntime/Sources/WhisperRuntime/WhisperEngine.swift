@@ -5,9 +5,21 @@ import whisper
 final class CancellationState: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
-    private let deadline = Date().addingTimeInterval(600)
+    private let deadline: TimeInterval
+    init(timeout: TimeInterval = 600) {
+        deadline = ProcessInfo.processInfo.systemUptime + timeout
+    }
     func cancel() { lock.withLock { cancelled = true } }
-    var shouldAbort: Bool { lock.withLock { cancelled || Date() >= deadline } }
+    var shouldAbort: Bool { lock.withLock { cancelled || ProcessInfo.processInfo.systemUptime >= deadline } }
+    func check() throws {
+        try lock.withLock {
+            if cancelled { throw CancellationError() }
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                throw NSError(domain: "OpenMac.Whisper", code: 2,
+                              userInfo: [NSLocalizedDescriptionKey: "Whisper 识别超时"])
+            }
+        }
+    }
 }
 
 /// 进程内运行官方 whisper.cpp；actor 串行复用模型，避免重复加载和并发访问 C context。
@@ -32,7 +44,7 @@ public actor WhisperEngine {
     }
 
     private func run(file: URL, model: URL, prompt: String, vadModel: URL?, cancellation: CancellationState) throws -> WhisperTranscript {
-        if cancellation.shouldAbort { throw CancellationError() }
+        try cancellation.check()
         if context == nil || modelPath != model.path {
             if let context { whisper_free(context); self.context = nil }
             var options = whisper_context_default_params()
@@ -43,6 +55,13 @@ public actor WhisperEngine {
             modelPath = model.path
         }
         guard let context else { throw failure("Whisper 未初始化") }
+        // 留出 whisper_token_prev；后续窗口使用滚动转写上下文，不把整份术语永久钉在窗口里。
+        let promptLimit = Int(whisper_n_text_ctx(context)) / 2 - 1
+        let tokenCount: (String) -> Int = { text in
+            text.withCString { max(0, -Int(whisper_tokenize(context, $0, nil, 0))) }
+        }
+        let fittedPrompt = try WhisperPrompt.fit(prompt, limit: promptLimit, tokenCount: tokenCount)
+        NSLog("[OpenMac.Whisper] 识别提示 token：%ld/%ld（原始 %ld）", tokenCount(fittedPrompt), promptLimit, tokenCount(prompt))
         let samples = try pcmSamples(file: file, cancellation: cancellation)
         guard !samples.isEmpty else { throw failure("音频没有有效采样") }
         var options = whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH)
@@ -50,7 +69,7 @@ public actor WhisperEngine {
         options.beam_search.beam_size = 5
         options.translate = false
         options.no_context = true
-        options.carry_initial_prompt = true
+        options.carry_initial_prompt = false
         options.print_progress = false
         options.print_realtime = false
         options.print_timestamps = false
@@ -67,7 +86,7 @@ public actor WhisperEngine {
         }
         // C 参数中的字符串指针在整个推理期间保持有效，不使用临时 NSString 指针。
         let status = "zh".withCString { language in
-            prompt.withCString { initialPrompt in
+            fittedPrompt.withCString { initialPrompt in
                 options.language = language
                 options.initial_prompt = initialPrompt
                 return (vadModel?.path ?? "").withCString { vadPath in
@@ -113,7 +132,7 @@ public actor WhisperEngine {
         var samples = [Float]()
         var ended = false
         while !ended {
-            if cancellation.shouldAbort { throw CancellationError() }
+            try cancellation.check()
             output.frameLength = 0
             var readError: Error?
             var conversionError: NSError?

@@ -18,6 +18,7 @@ import WhisperRuntime
                 let segments = try JSONSerialization.jsonObject(with: JSONEncoder().encode(transcript.segments))
                 let output: [String: Any] = ["file": path, "seconds": Date().timeIntervalSince(started), "text": transcript.text, "segments": segments]
                 print(String(data: try JSONSerialization.data(withJSONObject: output, options: [.sortedKeys]), encoding: .utf8)!)
+                fflush(stdout)
             }
         } catch {
             await WhisperEngine.shared.releaseModel()

@@ -20,6 +20,16 @@ final class TranscriptTests: XCTestCase {
         XCTAssertTrue(transcript.text.hasSuffix("谢谢观看"))
     }
 
+    func testChunkOffsetUsesOriginalAudioTime() {
+        let transcript = WhisperTranscript(segments: [
+            .init(start: 1, end: 5, text: "重复重复原话", meanLogProbability: -1.5, noSpeechProbability: 0.7)
+        ])
+        let shifted = transcript.offset(by: 240)
+        XCTAssertTrue(shifted.text.contains("04:01–04:05 识别存疑"))
+        XCTAssertTrue(shifted.text.hasSuffix("重复重复原话"))
+        XCTAssertEqual(transcript.segments[0].start, 1)
+    }
+
     func testNativeSilenceDoesNotProduceText() async throws {
         guard let path = ProcessInfo.processInfo.environment["WHISPER_TEST_MODEL"] else {
             throw XCTSkip("设置 WHISPER_TEST_MODEL 后执行本地模型集成测试")

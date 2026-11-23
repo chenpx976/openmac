@@ -1,6 +1,7 @@
 #if os(macOS)
 import Foundation
 import AVFoundation
+import Darwin
 import Speech
 #if canImport(WhisperRuntime)
 import WhisperRuntime
@@ -147,6 +148,18 @@ enum SpeechTextLayout {
 enum SpeechTranscriber {
     static let whisperModel = LiveConfiguration.directory.appendingPathComponent("models/ggml-large-v3-turbo-q5_0.bin")
     static let vadModel = LiveConfiguration.directory.appendingPathComponent("models/ggml-silero-v6.2.0.bin")
+    static let qwenDirectory = LiveConfiguration.directory.appendingPathComponent("models/Qwen3-ASR-1.7B-4bit")
+    static var qwenExecutable: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/openmac-qwen-worker") }
+    static var usesQwen: Bool {
+        #if arch(arm64)
+        guard #available(macOS 14.0, *) else { return false }
+        return FileManager.default.isExecutableFile(atPath: qwenExecutable.path)
+            && FileManager.default.fileExists(atPath: qwenDirectory.appendingPathComponent("model.safetensors").path)
+            && FileManager.default.fileExists(atPath: qwenDirectory.appendingPathComponent("config.json").path)
+        #else
+        return false
+        #endif
+    }
     static var usesWhisper: Bool {
         #if canImport(WhisperRuntime)
         return FileManager.default.fileExists(atPath: whisperModel.path)
@@ -155,11 +168,14 @@ enum SpeechTranscriber {
         #endif
     }
     static var engineName: String {
+        if usesQwen { return "Qwen3-ASR 1.7B · MLX" }
         if usesWhisper { return "Whisper Turbo Q5_0 · Metal" }
         if #available(macOS 26.0, *), Speech.SpeechTranscriber.isAvailable { return "系统长音频识别" }
         return "系统语音识别"
     }
     static func shutdown() async {
+        await SpeechWorker.shared.shutdown()
+        await SpeechWorker.qwen.shutdown()
         #if canImport(WhisperRuntime)
         await WhisperEngine.shared.releaseModel()
         #endif
@@ -221,11 +237,19 @@ enum SpeechTranscriber {
     }
 
     /// 旧系统分成最多 50 秒的小段；新系统使用完整音频上下文。
-    static func transcribe(file: URL, prompt: String = "") async throws -> String {
+    static func transcribe(file: URL, prompt: String = "",
+                           onProgress: @Sendable (String) async -> Void = { _ in }) async throws -> String {
+        try await SpeechWorker.shared.transcribe(file: file, prompt: prompt, onProgress: onProgress)
+    }
+
+    static func transcribeLocally(file: URL, prompt: String = "", startOffset: Double = 0) async throws -> String {
         let asset = AVURLAsset(url: file)
         let duration = try await asset.load(.duration).seconds
         guard duration.isFinite, duration > 0, duration <= 1800 else {
             throw APIRequestError.badRequest("语音时长必须在 0 至 1800 秒之间")
+        }
+        if usesQwen {
+            return try await SpeechWorker.qwen.recognizeOnly(file: file, prompt: prompt)
         }
         #if canImport(WhisperRuntime)
         if usesWhisper {
@@ -233,7 +257,8 @@ enum SpeechTranscriber {
             guard FileManager.default.fileExists(atPath: vadModel.path) else {
                 throw APIRequestError.internalError("缺少语音检测模型，请运行 scripts/install-whisper-model.sh")
             }
-            return try await WhisperEngine.shared.transcribe(file: file, model: whisperModel, prompt: hint, vadModel: vadModel).text
+            let transcript = try await WhisperEngine.shared.transcribe(file: file, model: whisperModel, prompt: hint, vadModel: vadModel)
+            return transcript.offset(by: startOffset).text
         }
         #endif
         if #available(macOS 26.0, *), Speech.SpeechTranscriber.isAvailable {
@@ -261,6 +286,205 @@ enum SpeechTranscriber {
             texts.append(text)
         }
         return texts.joined(separator: "\n")
+    }
+}
+
+/// 常驻子进程串行识别并复用模型。只有超时、取消、崩溃或关闭服务时才回收进程。
+/// 私有目录中的原子文件用于请求/响应，不让正文经过命令行或阻塞日志管道。
+actor SpeechWorker {
+    static let shared = SpeechWorker()
+    static let qwen = SpeechWorker(executable: SpeechTranscriber.qwenExecutable)
+    struct Input: Codable {
+        enum Operation: String, Codable { case prepare, recognize }
+        let file: URL
+        let prompt: String
+        var operation: Operation = .recognize
+        var startOffset: Double = 0
+    }
+    struct Output: Codable {
+        var text: String? = nil
+        var error: String? = nil
+        var plan: SpeechChunks.Plan? = nil
+    }
+    private struct Session {
+        let process: Process
+        let directory: URL
+        var input: URL { directory.appendingPathComponent("input.json") }
+        var output: URL { directory.appendingPathComponent("output.json") }
+    }
+    private let executable: URL?
+    private let timeout: TimeInterval
+    private var session: Session?
+    private var busy = false
+
+    init(executable: URL? = Bundle.main.executableURL, timeout: TimeInterval = 600) {
+        self.executable = executable
+        self.timeout = timeout
+    }
+
+    func transcribe(file: URL, prompt: String,
+                    onProgress: @Sendable (String) async -> Void = { _ in }) async throws -> String {
+        // actor 在等待响应时允许重入；明确串行化，防止两条请求覆盖同一个输入文件。
+        while busy {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        try Task.checkCancellation()
+        busy = true
+        defer { busy = false }
+        await onProgress("分析音频与规划分段")
+        let prepared = try await request(Input(file: file, prompt: prompt, operation: .prepare))
+        guard let plan = prepared.plan, !plan.parts.isEmpty, plan.parts.count <= 12 else {
+            throw APIRequestError.internalError("识别工作进程未返回有效的音频分段")
+        }
+        var texts = [String]()
+        for part in plan.parts {
+            try Task.checkCancellation()
+            let label = "第 \(part.index + 1)/\(plan.parts.count) 段（\(Int(part.start))–\(Int(part.start + part.duration)) 秒）"
+            let cache = SpeechChunks.resultURL(plan: plan, part: part, prompt: prompt)
+            do {
+                if part.silent {
+                    await onProgress("已跳过全零静音：" + label)
+                    continue
+                }
+                if let data = try? Data(contentsOf: cache), let saved = try? JSONDecoder().decode(Output.self, from: data),
+                   saved.error == nil, let text = saved.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    texts.append(text)
+                    await onProgress("已复用识别结果：" + label)
+                    continue
+                }
+                await onProgress("正在识别：" + label)
+                let result = try await request(Input(file: part.file, prompt: prompt, startOffset: part.start))
+                guard let text = result.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw APIRequestError.internalError("语音识别返回空文本")
+                }
+                try JSONEncoder().encode(result).write(to: cache, options: .atomic)
+                texts.append(text)
+                await onProgress("已完成：" + label)
+            } catch is CancellationError { throw CancellationError() }
+            catch {
+                throw SpeechChunks.Failure(unit: plan.key + ":" + cache.lastPathComponent,
+                                           detail: label + "识别失败：" + error.localizedDescription)
+            }
+        }
+        let text = texts.joined(separator: "\n\n")
+        guard !text.isEmpty else { throw APIRequestError.internalError("语音识别返回空文本") }
+        return text
+    }
+
+    /// 原生 Qwen 辅助进程只负责单段识别；规划与缓存仍由外层统一处理。
+    func recognizeOnly(file: URL, prompt: String) async throws -> String {
+        while busy { try await Task.sleep(nanoseconds: 50_000_000) }
+        try Task.checkCancellation()
+        busy = true
+        defer { busy = false }
+        let result = try await request(Input(file: file, prompt: prompt))
+        guard let text = result.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw APIRequestError.internalError("语音识别返回空文本")
+        }
+        return text
+    }
+
+    /// 每次规划或单段识别都拥有独立硬期限，不能用整条音频的累计耗时误杀正常长任务。
+    private func request(_ input: Input) async throws -> Output {
+        try Task.checkCancellation()
+        if let previous = session, !previous.process.isRunning { await discard(previous) }
+        let current = try session ?? launch()
+        session = current
+        let started = ProcessInfo.processInfo.systemUptime
+        let result: Output
+        do {
+            try JSONEncoder().encode(input).write(to: current.input, options: .atomic)
+            while !FileManager.default.fileExists(atPath: current.output.path) {
+                try Task.checkCancellation()
+                guard current.process.isRunning else {
+                    throw APIRequestError.internalError("识别工作进程异常退出（\(current.process.terminationStatus)）")
+                }
+                if ProcessInfo.processInfo.systemUptime - started >= timeout {
+                    throw APIRequestError.internalError("语音识别超时（工作进程已终止）")
+                }
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            try Task.checkCancellation()
+            result = try JSONDecoder().decode(Output.self, from: Data(contentsOf: current.output))
+            try FileManager.default.removeItem(at: current.output)
+        } catch {
+            await discard(current)
+            throw error
+        }
+        // 正常返回的识别错误（例如纯静音）进入队列重试，但无需丢弃健康的模型进程。
+        if let error = result.error { throw APIRequestError.internalError(error) }
+        return result
+    }
+
+    private func launch() throws -> Session {
+        guard let executable else { throw APIRequestError.internalError("无法定位识别工作进程") }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                               attributes: [.posixPermissions: 0o700])
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = ["--speech-worker", directory.path]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() }
+        catch { try? FileManager.default.removeItem(at: directory); throw error }
+        return Session(process: process, directory: directory)
+    }
+
+    private func discard(_ current: Session) async {
+        if session?.directory == current.directory { session = nil }
+        // SIGKILL 不依赖 C/GPU 线程响应取消。等待系统回收后才清理请求文件。
+        if current.process.isRunning { kill(current.process.processIdentifier, SIGKILL) }
+        while current.process.isRunning {
+            await Task.detached { try? await Task.sleep(nanoseconds: 20_000_000) }.value
+        }
+        try? FileManager.default.removeItem(at: current.directory)
+    }
+
+    func shutdown() async {
+        if let current = session { await discard(current) }
+    }
+
+    static func handle(_ request: Input) async throws -> Output {
+        switch request.operation {
+        case .prepare:
+            return Output(plan: try SpeechChunks.prepare(file: request.file))
+        case .recognize:
+            return Output(text: try await SpeechTranscriber.transcribeLocally(file: request.file,
+                prompt: request.prompt, startOffset: request.startOffset))
+        }
+    }
+
+    static func execute(directory: URL,
+                        handle: (Input) async throws -> Output = SpeechWorker.handle) async {
+        let parent = getppid()
+        let watchdog = DispatchSource.makeTimerSource(queue: .global())
+        watchdog.schedule(deadline: .now() + 1, repeating: 1)
+        watchdog.setEventHandler { if getppid() != parent || parent == 1 { _exit(1) } }
+        watchdog.resume()
+        defer { watchdog.cancel() }
+        let input = directory.appendingPathComponent("input.json")
+        let output = directory.appendingPathComponent("output.json")
+        while FileManager.default.fileExists(atPath: directory.path) {
+            guard FileManager.default.fileExists(atPath: input.path) else {
+                do { try await Task.sleep(nanoseconds: 50_000_000) } catch { break }
+                continue
+            }
+            let result: Output
+            do {
+                let request = try JSONDecoder().decode(Input.self, from: Data(contentsOf: input))
+                result = try await handle(request)
+            } catch {
+                result = Output(text: nil, error: error.localizedDescription)
+            }
+            do {
+                // 必须先移除请求再发布响应，否则下一条请求可能被上一条的清理覆盖。
+                try FileManager.default.removeItem(at: input)
+                try JSONEncoder().encode(result).write(to: output, options: .atomic)
+            } catch { _exit(1) }
+        }
+        await SpeechTranscriber.shutdown()
     }
 }
 #endif

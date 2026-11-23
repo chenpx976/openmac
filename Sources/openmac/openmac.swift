@@ -2,6 +2,17 @@
 import SwiftUI
 
 @main
+struct OpenMacEntry {
+    @MainActor
+    static func main() async {
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--speech-worker" {
+            await SpeechWorker.execute(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
+            return
+        }
+        OpenMacApp.main()
+    }
+}
+
 struct OpenMacApp: App {
     @NSApplicationDelegateAdaptor(OpenMacLifecycle.self) private var lifecycle
     @StateObject private var model = OpenMacAppModel()

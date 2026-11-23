@@ -1,6 +1,7 @@
 #if os(macOS)
 import Foundation
 import CryptoKit
+import NaturalLanguage
 
 struct LiveConfiguration: Codable {
     var barkURL = ""
@@ -90,17 +91,34 @@ enum SpeechVocabulary {
         for message in sources {
             let text = String(message.org_msg_content.prefix(500))
                 .replacingOccurrences(of: "<[^>]*>", with: " ", options: .regularExpression)
+            let tagger = NLTagger(tagSchemes: [.lexicalClass])
+            tagger.string = text
+            tagger.setLanguage(.simplifiedChinese, range: text.startIndex..<text.endIndex)
             for match in pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
                 if let range = Range(match.range, in: text) {
                     let word = String(text[range])
-                    if seen.insert(word).inserted { words.append(word) }
+                    if !manual.contains(word), isVocabulary(word, range: range, tagger: tagger), seen.insert(word).inserted { words.append(word) }
                 }
             }
         }
         let terms = words.prefix(24).sorted().joined(separator: "、")
         guard !terms.isEmpty else { return manual }
-        // 将房间词语放在提示末尾，避免长手工提示挤掉当前房间的名称。
+        // 自动补充只保留名词/未登录短名称，不能把普通口语句子当作识别提示。
         return manual + "\n原始文字中的词语：\(terms)。"
+    }
+
+    private static func isVocabulary(_ word: String, range: Range<String.Index>, tagger: NLTagger) -> Bool {
+        guard !["左右", "一下", "这样", "这个", "那个", "什么", "大家"].contains(word) else { return false }
+        var tags = [NLTag]()
+        // 在完整原句内判定词性；脱离上下文的“修正”等动词容易被误判为名词。
+        tagger.enumerateTags(in: range, unit: .word, scheme: .lexicalClass,
+                             options: [.omitWhitespace, .omitPunctuation, .joinNames]) { tag, _ in
+            tags.append(tag ?? .other)
+            return true
+        }
+        guard !tags.isEmpty, tags.allSatisfy({ $0 == .noun || $0 == .otherWord }) else { return false }
+        // 中文未登录名称可能逐字标注为 OtherWord，允许短名称，避免把整句未知文本塞进去。
+        return tags.contains(.noun) || word.count <= 4
     }
 }
 
@@ -137,6 +155,7 @@ struct LiveJob: Codable {
     var recognitionVersion: Int? = nil
     var speechProfile: String? = nil
     var attempts = 0
+    var failureCounts: [String: Int]? = nil
     var retryAt = Date.distantPast
     var error: String?
     var notified = false
@@ -178,6 +197,10 @@ actor LivePipeline {
     private var startupError: String?
     private var processing = false
     private var worker: Task<Void, Never>?
+    private var notificationWorker: Task<Void, Never>?
+    private var sendingNotifications = false
+    private var activeJob: (id: String, started: Date)?
+    private var activeStage = ""
     private var lastError = ""
     private let file: URL
     private let send: (URLRequest) async throws -> (Data, URLResponse)
@@ -289,6 +312,7 @@ actor LivePipeline {
                 next.jobs[index].result = nil
                 next.jobs[index].error = nil
                 next.jobs[index].attempts = 0
+                next.jobs[index].failureCounts = nil
                 next.jobs[index].retryAt = .distantPast
                 next.jobs[index].notified = false
             }
@@ -296,7 +320,7 @@ actor LivePipeline {
         lastError = ""
     }
 
-    private static let speechVersion = 6
+    static let speechVersion = 8
 
     private func speechPrompt(room: String) -> String {
         SpeechVocabulary.prompt(manual: config?.speechPrompt ?? "", messages: state.jobs.filter { $0.room == room }.map(\.message))
@@ -367,6 +391,7 @@ actor LivePipeline {
                     next.jobs[index].result = nil
                     next.jobs[index].error = nil
                     next.jobs[index].attempts = 0
+                    next.jobs[index].failureCounts = nil
                     next.jobs[index].retryAt = .distantPast
                 }
             }
@@ -479,6 +504,7 @@ actor LivePipeline {
         let sending = state.outbox.filter { !$0.sent }.count
         return "语音：\(SpeechTranscriber.engineName)；待识别 \(waiting) 条，待推送 \(sending) 条通知" +
             (config?.barkURL.isEmpty != false ? "；尚未配置 Bark" : "") +
+            (activeJob.map { "；正在处理 \($0.id)，阶段：\(activeStage)，已用时 \(Int(Date().timeIntervalSince($0.started))) 秒" } ?? "") +
             (lastError.isEmpty ? "" : "；\(lastError)")
     }
 
@@ -486,24 +512,37 @@ actor LivePipeline {
         guard worker == nil else { return }
         worker = Task {
             while !Task.isCancelled {
-                await processOnce()
+                await processOnce(deliverNotifications: false)
                 // 有积压时只短暂让出执行权；空闲或等待重试时再低频轮询。
                 let ready = state.jobs.contains { $0.result == nil && $0.retryAt <= Date() }
                 do { try await Task.sleep(nanoseconds: ready ? 100_000_000 : 2_000_000_000) } catch { break }
             }
         }
+        notificationWorker = Task {
+            while !Task.isCancelled {
+                await processNotifications()
+                do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { break }
+            }
+        }
     }
 
-    func stop() { worker?.cancel(); worker = nil }
+    func stop() async {
+        worker?.cancel()
+        notificationWorker?.cancel()
+        worker = nil
+        notificationWorker = nil
+        await SpeechWorker.shared.shutdown()
+    }
 
     func shutdown() async {
         let current = worker
-        worker = nil
-        current?.cancel()
+        let notifications = notificationWorker
+        await stop()
         await current?.value
+        await notifications?.value
     }
 
-    func processOnce() async {
+    func processOnce(deliverNotifications: Bool = true) async {
         guard !processing, startupError == nil else { return }
         processing = true
         defer { processing = false }
@@ -513,6 +552,15 @@ actor LivePipeline {
                 .sorted { ($0.notify != false ? 0 : 1) < ($1.notify != false ? 0 : 1) }.prefix(50)
             for job in jobs {
                 try Task.checkCancellation()
+                activeJob = (job.message.comment_id, Date())
+                activeStage = "准备媒体"
+                NSLog("[OpenMac] 开始处理消息 %@", job.message.comment_id)
+                defer {
+                    NSLog("[OpenMac] 结束处理消息 %@，耗时 %.1f 秒", job.message.comment_id,
+                          Date().timeIntervalSince(activeJob?.started ?? Date()))
+                    activeJob = nil
+                    activeStage = ""
+                }
                 let prompt = speechPrompt(room: job.room)
                 let profile = Self.speechProfile(prompt)
                 do {
@@ -527,12 +575,19 @@ actor LivePipeline {
                 } catch is CancellationError { throw CancellationError() }
                 catch {
                     let detail = error.localizedDescription
+                    NSLog("[OpenMac] 消息 %@ 处理失败：%@", job.message.comment_id, detail)
                     lastError = detail
                     try transaction { next in
                         guard let index = next.jobs.firstIndex(where: { $0.key == job.key }) else { return }
                         next.jobs[index].recognitionVersion = Self.speechVersion
                         next.jobs[index].speechProfile = profile
-                        next.jobs[index].attempts += 1
+                        // 每个分段独立累计，规划阶段偶发失败或切换分段都不能清空已有失败次数。
+                        let failureUnit = (error as? SpeechChunks.Failure)?.unit ?? "message"
+                        let previous = next.jobs[index].failureCounts?[failureUnit]
+                            ?? (next.jobs[index].failureCounts == nil && failureUnit == "message" ? next.jobs[index].attempts : 0)
+                        next.jobs[index].attempts = previous + 1
+                        if next.jobs[index].failureCounts == nil { next.jobs[index].failureCounts = [:] }
+                        next.jobs[index].failureCounts?[failureUnit] = previous + 1
                         next.jobs[index].error = detail
                         next.jobs[index].retryAt = Date().addingTimeInterval(Double(next.jobs[index].attempts * 30))
                         if next.jobs[index].attempts >= 3 {
@@ -544,10 +599,19 @@ actor LivePipeline {
                 // 长识别完成后及时处理推送，让下一轮优先领取实时消息。
                 if Date().timeIntervalSince(started) >= 2 { break }
             }
-            try enqueueNotifications()
-            try await sendNotifications()
+            if deliverNotifications { await processNotifications() }
         } catch is CancellationError { }
         catch { lastError = error.localizedDescription }
+    }
+
+    func processNotifications() async {
+        guard !sendingNotifications, startupError == nil else { return }
+        sendingNotifications = true
+        defer { sendingNotifications = false }
+        do {
+            try enqueueNotifications()
+            try await sendNotifications()
+        } catch { lastError = error.localizedDescription }
     }
 
     private func render(_ message: LiveMessage, mediaFiles: [String: String], speechPrompt: String) async throws -> String {
@@ -590,18 +654,28 @@ actor LivePipeline {
             data = try await Self.download(url)
         }
         let text: String
+        activeStage = speech ? "语音识别（硬期限 600 秒）" : "图片识别"
         if speech {
             let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp3")
             try data.write(to: file)
             defer { try? FileManager.default.removeItem(at: file) }
             if let transcribe { text = try await transcribe(file).trimmingCharacters(in: .whitespacesAndNewlines) }
-            else { text = try await SpeechTranscriber.transcribe(file: file, prompt: prompt).trimmingCharacters(in: .whitespacesAndNewlines) }
+            else {
+                text = try await SpeechTranscriber.transcribe(file: file, prompt: prompt) { stage in
+                    await self.updateSpeechStage(stage)
+                }.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             guard !text.isEmpty else { throw APIRequestError.internalError("语音识别返回空文本，请重试识别") }
         } else {
             text = try OCRService().recognizeText(in: data).text
         }
         try transaction { $0.cache[key] = text }
         return text
+    }
+
+    private func updateSpeechStage(_ stage: String) {
+        activeStage = stage
+        if let activeJob { NSLog("[OpenMac] 消息 %@：%@", activeJob.id, stage) }
     }
 
     static func mediaURL(_ string: String) throws -> URL {
@@ -752,6 +826,7 @@ actor LivePipeline {
     private func sendNotifications() async throws {
         guard let config, !config.barkURL.isEmpty, let url = URL(string: config.barkURL) else { return }
         for notification in state.outbox.filter({ !$0.sent }).prefix(50) {
+            try Task.checkCancellation()
             if notification.retryAt > Date() { break }
             try Task.checkCancellation()
             do {
@@ -783,6 +858,9 @@ actor LivePipeline {
                         next.outbox[index].lastFailure = nil
                     }
                 }
+                if lastError == "Bark 推送失败，将在 30 秒后重试" { lastError = "" }
+            } catch is CancellationError {
+                return
             } catch {
                 lastError = "Bark 推送失败，将在 30 秒后重试"
                 try transaction { next in

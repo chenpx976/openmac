@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import AVFoundation
 
 func check(_ value: Bool, _ message: String) throws {
     if !value { throw NSError(domain: "LiveChecks", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
@@ -127,7 +128,206 @@ struct LiveChecks {
         } catch is APIRequestError { }
     }
 
+    static func checkIndependentNotifications(directory: URL, config: LiveConfiguration) async throws {
+        let requests = Requests()
+        let pipeline = LivePipeline(directory: directory.appendingPathComponent("independent-notifications"),
+            configuration: config, send: { request in
+                await requests.record(request)
+                return (Data("{\"code\":200}".utf8), HTTPURLResponse(url: request.url!, statusCode: 200,
+                    httpVersion: nil, headerFields: nil)!)
+            }, transcribe: { _ in
+                try await Task.sleep(nanoseconds: 30_000_000_000)
+                return "完成"
+            })
+        let url = "https://media.myqcloud.com/voice.mp3"
+        let voice = LiveMessage(comment_id: "slow-voice", content_type: 3, user_type: 1, org_msg_content: "",
+            more_info: .object(["url": .string(url)]), created_timestamp: 1, wx_nickname: nil, comment_name: nil)
+        var batch = LiveBatch(appId: "app", aliveId: "live", roomId: "room", title: "测试", messages: [voice])
+        batch.media = [LiveMediaReference(url: url, field: "audio")]
+        batch.notify = false
+        _ = try await pipeline.ingest(batch, files: ["audio": Data([1])])
+        let recognition = Task { await pipeline.processOnce(deliverNotifications: false) }
+        defer { recognition.cancel() }
+        for _ in 0..<100 {
+            if await pipeline.statusText().contains("语音识别（硬期限") { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try check(await pipeline.statusText().contains("正在处理 slow-voice"), "应展示当前任务与处理阶段")
+        _ = try await pipeline.notifyMarkdown(MarkdownNotificationRequest(id: UUID(), title: "测试", markdown: "已准备好的通知"))
+        await pipeline.processNotifications()
+        try check(await requests.count == 1, "识别未返回时也应发送已经准备好的通知")
+        recognition.cancel()
+        await recognition.value
+        try check(!(await pipeline.statusText()).contains("正在处理"), "取消后应清理任务状态")
+    }
+
+    static func checkSegmentFailureBudget(directory: URL, config: LiveConfiguration) async throws {
+        let folder = directory.appendingPathComponent("segment-failure-budget")
+        let url = "https://media.myqcloud.com/failure.mp3"
+        let voice = LiveMessage(comment_id: "segmented", content_type: 3, user_type: 1, org_msg_content: "",
+            more_info: .object(["url": .string(url)]), created_timestamp: 1, wx_nickname: nil, comment_name: nil)
+        var batch = LiveBatch(appId: "app", aliveId: "live", roomId: "room", title: "测试", messages: [voice])
+        batch.media = [LiveMediaReference(url: url, field: "audio")]
+        batch.notify = false
+        let initial = LivePipeline(directory: folder, configuration: config)
+        _ = try await initial.ingest(batch, files: ["audio": Data([1])])
+        let file = folder.appendingPathComponent("queue.json")
+        for (unit, expected) in [("part-0", 1), ("part-1", 1), ("part-0", 2), ("part-1", 2), ("part-1", 3)] {
+            var state = try JSONDecoder().decode(LiveState.self, from: Data(contentsOf: file))
+            state.jobs[0].retryAt = .distantPast
+            try JSONEncoder().encode(state).write(to: file)
+            let pipeline = LivePipeline(directory: folder, configuration: config,
+                send: { _ in fatalError("静默失败测试不能推送") }, transcribe: { _ in
+                    throw SpeechChunks.Failure(unit: unit, detail: "分段超时")
+                })
+            await pipeline.processOnce()
+            state = try JSONDecoder().decode(LiveState.self, from: Data(contentsOf: file))
+            try check(state.jobs[0].attempts == expected, "各失败段独立累计计数，交替失败不能清空此前的次数")
+            try check((state.jobs[0].result != nil) == (expected == 3), "每个失败段必须拥有三次机会且不能无限重试")
+        }
+    }
+
+    static func checkChunking(directory: URL) async throws {
+        try check(SpeechChunks.boundaries(energy: Array(repeating: 0.1, count: 3000), duration: 300) == [0, 300],
+                  "5 分钟以内必须保持整段")
+        let uninterrupted = SpeechChunks.boundaries(energy: Array(repeating: 0.1, count: 18000), duration: 1800)
+        try check(uninterrupted.first == 0 && uninterrupted.last == 1800 && zip(uninterrupted, uninterrupted.dropFirst()).allSatisfy {
+            $1 > $0 && $1 - $0 <= 300
+        }, "连续讲话也必须完整覆盖且每段不超过 5 分钟")
+        let folder = directory.appendingPathComponent("chunking")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("long.caf")
+        let format = AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 800)!
+        buffer.frameLength = 800
+        do {
+            let output = try AVAudioFile(forWriting: file, settings: format.settings)
+            for window in 0..<6100 {
+                let silent = (2300..<2310).contains(window) || (4700..<4710).contains(window)
+                for index in 0..<800 { buffer.floatChannelData![0][index] = silent ? 0 : Float(window % 20 + 1) / 100 }
+                try output.write(from: buffer)
+            }
+        }
+        let root = folder.appendingPathComponent("cache")
+        let plan = try SpeechChunks.prepare(file: file, root: root)
+        try check(plan.parts.count == 3 && abs(plan.parts[1].start - 230.5) < 0.11 && abs(plan.parts[2].start - 470.5) < 0.11,
+                  "应优先在自然停顿中间切分")
+        let original = try AVAudioFile(forReading: file)
+        let expected = AVAudioPCMBuffer(pcmFormat: original.processingFormat, frameCapacity: 800)!
+        var totalFrames: Int64 = 0
+        for part in plan.parts {
+            let audio = try AVAudioFile(forReading: part.file)
+            totalFrames += audio.length
+            while audio.framePosition < audio.length {
+                try audio.read(into: buffer, frameCount: 800)
+                try original.read(into: expected, frameCount: buffer.frameLength)
+                try check(buffer.frameLength == expected.frameLength, "分段不能丢帧")
+                let count = Int(buffer.frameLength)
+                try check(memcmp(buffer.floatChannelData![0], expected.floatChannelData![0], count * MemoryLayout<Float>.size) == 0,
+                          "合并全部分段应逐采样等于原音频，不能重复或删掉边界")
+            }
+        }
+        try check(totalFrames == original.length && original.framePosition == original.length, "总音频长度必须保持")
+        let manifest = plan.directory.appendingPathComponent("plan.json")
+        let before = try Data(contentsOf: manifest)
+        let resumed = try SpeechChunks.prepare(file: file, root: root)
+        try check(resumed.key == plan.key && (try Data(contentsOf: manifest)) == before, "分段计划应持久复用")
+        try check(SpeechChunks.resultURL(plan: plan, part: plan.parts[0], prompt: "旧术语") !=
+                  SpeechChunks.resultURL(plan: plan, part: plan.parts[0], prompt: "新术语"), "术语变化必须使分段转写缓存失效")
+
+        let mockFolder = folder.appendingPathComponent("mock")
+        try FileManager.default.createDirectory(at: mockFolder, withIntermediateDirectories: true)
+        let worker = SpeechWorker(timeout: 2)
+        let source = mockFolder.appendingPathComponent("long-source")
+        do {
+            _ = try await worker.transcribe(file: source, prompt: "retry")
+            throw NSError(domain: "segment crash accepted", code: 1)
+        } catch let error as SpeechChunks.Failure {
+            try check(error.detail.contains("第 2/2 段"), "失败应报告具体分段")
+        }
+        let text = try await worker.transcribe(file: source, prompt: "retry")
+        try check(text.components(separatedBy: "重复原话").count - 1 == 4 && text.contains("180.0秒"),
+                  "分段合并应保留原话重复并传递原音频偏移")
+        try check(try String(contentsOf: mockFolder.appendingPathComponent("part-0.count")) == "1", "重试不能重新识别已成功段")
+        try check(try String(contentsOf: mockFolder.appendingPathComponent("part-1.count")) == "2", "只重试失败段")
+        await worker.shutdown()
+        let restarted = SpeechWorker(timeout: 2)
+        try check(try await restarted.transcribe(file: source, prompt: "retry") == text, "重启后应复用全部成功段")
+        try check(try String(contentsOf: mockFolder.appendingPathComponent("part-1.count")) == "2", "重启不应重新识别成功段")
+        _ = try await restarted.transcribe(file: source, prompt: "新的术语")
+        try check(try String(contentsOf: mockFolder.appendingPathComponent("part-0.count")) == "2", "新提示必须重新识别分段")
+        await restarted.shutdown()
+        let slowWorker = SpeechWorker(timeout: 0.8)
+        let started = ProcessInfo.processInfo.systemUptime
+        _ = try await slowWorker.transcribe(file: source, prompt: "slow")
+        try check(ProcessInfo.processInfo.systemUptime - started > 0.8, "整条语音累计超过单段期限仍应成功")
+        await slowWorker.shutdown()
+    }
+
+    static func checkWorkerRecovery() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let worker = SpeechWorker(timeout: 0.8)
+        let file = folder.appendingPathComponent("source")
+        let first = try await worker.transcribe(file: file, prompt: "first")
+        let second = try await worker.transcribe(file: file, prompt: "second")
+        let pid = first.components(separatedBy: ":")[0]
+        try check(second == "\(pid):second", "连续识别必须复用同一工作进程")
+        let started = ProcessInfo.processInfo.systemUptime
+        do {
+            _ = try await worker.transcribe(file: file, prompt: "hang")
+            throw NSError(domain: "timeout not enforced", code: 1)
+        } catch is SpeechChunks.Failure { }
+        try check(ProcessInfo.processInfo.systemUptime - started < 5, "卡住的进程必须在硬期限后回收")
+        try check(kill(Int32(pid)!, 0) != 0, "超时后不能遗留进程")
+        let recovered = try await worker.transcribe(file: file, prompt: "recovered")
+        try check(!recovered.hasPrefix(pid + ":"), "超时后应新建进程继续识别")
+        let task = Task { try await worker.transcribe(file: file, prompt: "hang") }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        task.cancel()
+        do { _ = try await task.value; throw NSError(domain: "cancellation ignored", code: 1) }
+        catch is CancellationError { }
+        do {
+            _ = try await worker.transcribe(file: file, prompt: "crash")
+            throw NSError(domain: "failed worker accepted", code: 1)
+        } catch is SpeechChunks.Failure { }
+        async let a = worker.transcribe(file: file, prompt: "a")
+        async let b = worker.transcribe(file: file, prompt: "b")
+        let values = try await [a, b]
+        try check(values[0].hasSuffix(":a") && values[1].hasSuffix(":b"), "并发请求不得覆盖或串结果")
+        let lastPID = Int32(values[0].components(separatedBy: ":")[0])!
+        await worker.shutdown()
+        try check(kill(lastPID, 0) != 0, "关闭服务应释放常驻工作进程")
+    }
+
     static func main() async throws {
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--speech-worker" {
+            await SpeechWorker.execute(directory: URL(fileURLWithPath: CommandLine.arguments[2])) { request in
+                let folder = request.file.deletingLastPathComponent()
+                if request.operation == .prepare {
+                    let parts = request.file.lastPathComponent == "long-source"
+                        ? (0..<2).map { SpeechChunks.Part(index: $0, file: folder.appendingPathComponent("part-\($0)"),
+                                                         start: Double($0 * 180), duration: 180, silent: false) }
+                        : [SpeechChunks.Part(index: 0, file: request.file, start: 0, duration: 1, silent: false)]
+                    return SpeechWorker.Output(plan: SpeechChunks.Plan(key: "fixture", directory: folder, parts: parts))
+                }
+                let prompt = request.prompt
+                if prompt == "hang" { try await Task.sleep(nanoseconds: 30_000_000_000) }
+                if prompt == "crash" { _exit(42) }
+                if prompt == "slow" { try await Task.sleep(nanoseconds: 500_000_000) }
+                if request.file.lastPathComponent.hasPrefix("part-") {
+                    let countFile = request.file.appendingPathExtension("count")
+                    let count = (try? String(contentsOf: countFile)).flatMap(Int.init) ?? 0
+                    try String(count + 1).write(to: countFile, atomically: true, encoding: .utf8)
+                    if request.file.lastPathComponent == "part-1", count == 0 { _exit(42) }
+                    return SpeechWorker.Output(text: "重复原话，重复原话。第\(request.startOffset)秒")
+                }
+                return SpeechWorker.Output(text: "\(getpid()):\(prompt)")
+            }
+            return
+        }
+        try await checkWorkerRecovery()
         var transcript = SpeechTranscript()
         transcript.accept("第一")
         transcript.accept("第一句话")
@@ -161,6 +361,7 @@ struct LiveChecks {
 
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
+        try await checkChunking(directory: directory)
         var config = LiveConfiguration()
         config.barkURL = "https://example.invalid/test-key"
         let requests = Requests()
@@ -283,6 +484,14 @@ struct LiveChecks {
         let termPrompt = SpeechVocabulary.prompt(manual: "简体中文。", messages: [termsMessage, voice])
         try check(termPrompt.contains("星河") && termPrompt.contains("辰光") && !termPrompt.contains("20") && !termPrompt.contains("30"), "术语应来自原文且不包含数字")
         try check(termPrompt == SpeechVocabulary.prompt(manual: "简体中文。", messages: [voice, termsMessage]), "相同原文的提示应稳定")
+        let chatter = LiveMessage(comment_id: "chatter", content_type: 0, user_type: 1,
+            org_msg_content: "修正一下，大概就是这样，我去修一下麦克风，左右。", more_info: nil,
+            created_timestamp: 1700000002, wx_nickname: nil, comment_name: nil)
+        let filtered = SpeechVocabulary.prompt(manual: "长鑫、中概互联网。", messages: [chatter, termsMessage])
+        try check(!filtered.contains("修正一下") && !filtered.contains("大概就是这样") && !filtered.contains("我去修一下麦克风")
+            && !filtered.contains("左右"), "普通口语不能作为术语干扰识别")
+        try check(filtered.contains("星河") && filtered.contains("辰光") && filtered.hasPrefix("长鑫、中概互联网。"),
+            "过滤普通句子不能丢掉原文短名称或手工术语")
         var otherRoom = LiveBatch(appId: "app", aliveId: "source", roomId: "other-room", title: "其他房间", messages: [termsMessage])
         otherRoom.notify = false
         _ = try await fixedSpeech.ingest(otherRoom)
@@ -332,6 +541,8 @@ struct LiveChecks {
         do { _ = try await noBark.notifyMarkdown(exportNotice); throw NSError(domain: "missing Bark accepted", code: 1) }
         catch is APIRequestError { }
 
+        try await checkSegmentFailureBudget(directory: directory, config: config)
+        try await checkIndependentNotifications(directory: directory, config: config)
         try await checkImageNotifications(directory: directory, config: config)
         try await checkTranscriptQueries(directory: directory, config: config)
 

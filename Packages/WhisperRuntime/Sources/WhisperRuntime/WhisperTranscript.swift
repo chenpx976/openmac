@@ -13,6 +13,14 @@ public struct TranscribedSegment: Codable, Sendable {
 public struct WhisperTranscript: Codable, Sendable {
     public let segments: [TranscribedSegment]
 
+    /// 分段识别的置信提示使用原音频时间，不能让每段都从 00:00 开始。
+    public func offset(by seconds: Double) -> WhisperTranscript {
+        WhisperTranscript(segments: segments.map {
+            TranscribedSegment(start: $0.start + seconds, end: $0.end + seconds, text: $0.text,
+                               meanLogProbability: $0.meanLogProbability, noSpeechProbability: $0.noSpeechProbability)
+        })
+    }
+
     /// 保留全部识别文字和口语重复；时间边界辅助分段，低置信片段只标注、不删除。
     public var text: String {
         var output = ""
