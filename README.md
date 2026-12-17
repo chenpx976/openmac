@@ -1,13 +1,79 @@
 ![logo](./assets/AppIcon128.png)
+
 # OpenMac
 
-本分支支持接收文字、图片和音频消息，完成语音转写、中文 OCR，并可转发到 Bark。使用方法见 [消息接收与转发](LIVE_MESSAGES.md)。
+OpenMac 是一个 macOS 本地工具，提供音视频字幕、直播消息识别与转发，以及基于系统能力的 HTTP API。
 
-OpenMac runs a local HTTP server and provides APIs for image OCR recognition, multilingual translation, web page content retrieval, face and facial location recognition, QR code/barcode recognition in images, and text-to-speech (TTS) capabilities. This service is based on the above functions provided by the native macOS system and is completely free without incurring any additional costs.
+- **本地字幕**：导入 MP3 / MP4，生成带时间戳的字幕，支持增量预览、历史记录、断点续跑和 TXT / SRT 导出。
+- **消息接收与转发**：接收文字、图片和音频，完成中文 OCR、语音转写与 Markdown 导出，可选发送 Bark 通知。
+- **本地 HTTP API**：提供 OCR、翻译、网页内容获取、网页搜索、人脸检测、二维码/条形码识别和文字转语音。
 
-OpenMac 运行一个本地 HTTP 服务器，提供图像OCR识别、多语言翻译、网页内容获取、人脸和面部位置识别、图像中的二维码/条形码识别、 文字到语音转换（TTS）能力的 API 接口，该服务基于原生 macOS 系统能力提供的上述功能，完全免费无需消耗额外成本。
+## 安装与启动
 
-## Usage
+主应用需要 **macOS 13.3+、Xcode 26+**。Qwen 识别引擎需要 Apple Silicon 和 macOS 14+；原生翻译 API 需要 macOS 15+。
+
+在本仓库目录执行：
+
+```bash
+# 本地字幕必需：下载 Whisper Turbo 和 Silero VAD 模型
+bash scripts/install-whisper-model.sh
+
+# 构建、安装并启动应用
+bash scripts/install-live.sh
+```
+
+安装位置为 `~/Applications/OpenMac Live.app`。安装脚本会退出并替换已运行的旧版应用，请先完成当前任务。
+
+直播语音可选使用 Qwen3-ASR 1.7B 4bit；安装模型及 Metal 工具链后，再运行安装脚本打包辅助进程。直播语音优先使用已安装的 Qwen，其次为 Whisper，最后回退到系统语音识别。**本地字幕始终使用 Whisper Turbo + Silero VAD**，需要安装对应模型。
+
+模型配置、Qwen 安装和消息接入步骤见 [消息接收、转发与本地字幕指南](LIVE_MESSAGES.md)；开发环境说明见 [DEVELOPMENT.md](DEVELOPMENT.md)。
+
+## 本地音视频字幕
+
+1. 打开应用，切换到 **本地字幕**。
+2. 点击 **选择 MP3 / MP4**，或将一个本地文件拖入页面。
+3. 默认使用单路识别；开始前可选择双路，同时处理两个音频片段，但会增加内存和 GPU 占用。
+4. 字幕随识别进度逐步显示，可选择、复制当前文字。关闭 **跟随输出** 后可向上阅读；临时字幕会在分段完成后校正。
+5. 完成后点击 **导出 TXT** 或 **导出 SRT**，分别保存正文或带时间戳的字幕。
+
+预览使用 macOS 原生文本视图，支持长字幕折行、滚动和文本选择。字幕从音轨识别生成；人名、数字和时间边界仍需人工核对。
+
+### 历史记录与续跑
+
+- 点击 **历史记录**，可打开已保存字幕，直接复制或导出，无需重新识别；点击 **刷新历史** 可重新读取缓存。
+- 历史列表显示文件名、日期和完成段数。旧缓存没有文件名时显示“历史音视频 + 编号”；不同识别配置的结果分别保留。
+- 取消、失败或重启后，已完成的片段仍保存在本机。重新选择同一文件可继续未完成片段；准备阶段中断则需重新准备音频。
+- 未完成任务也可从历史记录打开已保存部分，导出文件使用 `.partial.txt` / `.partial.srt` 后缀。
+
+本地字幕无需开启 HTTP 服务，也不发送 Bark 通知。长音频按停顿分段处理，缓存位于：
+
+```text
+~/Library/Application Support/OpenMacLive/local-subtitles/
+```
+
+缓存包含音频分段和字幕，当前不会自动清理；PCM 音频每小时约占 230 MB，首次准备时需额外临时空间。退出应用后可删除缓存释放空间，但对应历史记录与续跑能力也会一并移除；原始文件和已导出的字幕不受影响。
+
+## 直播消息与 Bark 转发
+
+在 **消息转发** 页面配置接收、识别与导出；需要推送时填写 Bark 地址。浏览器扩展将直播消息发送到本地服务，应用持久化后异步处理，识别完成与通知送达分别记录，失败可重试。
+
+详细接入方式、模型选择、数据目录与验证命令见 [LIVE_MESSAGES.md](LIVE_MESSAGES.md)。
+
+## 开发与验证
+
+以下命令在本仓库目录运行：
+
+```bash
+# 仅构建，不替换已安装应用
+xcodebuild -project openmac.xcodeproj -scheme openmac -configuration Debug CODE_SIGNING_ALLOWED=NO build
+
+# 消息队列、字幕恢复、媒体处理、并发、长文本预览与历史记录检查
+bash scripts/test-live.sh
+```
+
+## HTTP API Reference
+
+开启本地服务后可调用以下 API。默认端口为 `8080`；配套浏览器扩展当前固定连接 `127.0.0.1:8080`，联用时请保留该端口。
 
 By default OpenMac listens on `http://localhost:8080`. Every `/api/*` endpoint returns a uniform JSON envelope:
 
