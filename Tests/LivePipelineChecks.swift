@@ -304,6 +304,7 @@ struct LiveChecks {
     static func main() async throws {
         if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--speech-worker" {
             await SpeechWorker.execute(directory: URL(fileURLWithPath: CommandLine.arguments[2])) { request in
+                if let result = try await handleSubtitleStreamingFixture(request) { return result }
                 let folder = request.file.deletingLastPathComponent()
                 if request.operation == .prepare {
                     let parts = request.file.lastPathComponent == "long-source"
@@ -313,6 +314,16 @@ struct LiveChecks {
                     return SpeechWorker.Output(plan: SpeechChunks.Plan(key: "fixture", directory: folder, parts: parts))
                 }
                 let prompt = request.prompt
+                if prompt == "subtitle-hold" || prompt == "live-hold" {
+                    try String(getpid()).write(to: folder.appendingPathComponent(prompt + ".started"),
+                                               atomically: true, encoding: .utf8)
+                    while !FileManager.default.fileExists(atPath: folder.appendingPathComponent(prompt + ".release").path) {
+                        try await Task.sleep(nanoseconds: 20_000_000)
+                    }
+                }
+                if request.operation == .subtitles {
+                    return SpeechWorker.Output(cues: [SpeechSubtitleCue(start: 0.1, end: 0.8, text: "\(getpid()):\(prompt)")])
+                }
                 if prompt == "hang" { try await Task.sleep(nanoseconds: 30_000_000_000) }
                 if prompt == "crash" { _exit(42) }
                 if prompt == "slow" { try await Task.sleep(nanoseconds: 500_000_000) }
@@ -362,6 +373,11 @@ struct LiveChecks {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         try await checkChunking(directory: directory)
+        try await checkLocalSubtitles(directory: directory)
+        try await checkSubtitleSpeech(directory: directory)
+        try await checkSubtitleMedia(directory: directory)
+        try await checkSubtitleStreaming(directory: directory)
+        try await checkSubtitlePreview(directory: directory)
         var config = LiveConfiguration()
         config.barkURL = "https://example.invalid/test-key"
         let requests = Requests()

@@ -1,0 +1,126 @@
+import Foundation
+import Darwin
+
+private actor SubtitleSpeechPause {
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func hold() async {
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func waitUntilHeld() async throws {
+        for _ in 0..<200 {
+            if continuation != nil { return }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        throw NSError(domain: "Speech progress did not pause", code: 1)
+    }
+
+    func release() {
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+private func waitForSpeechFixture(_ file: URL) async throws -> String {
+    for _ in 0..<200 {
+        if let value = try? String(contentsOf: file) { return value }
+        try await Task.sleep(nanoseconds: 20_000_000)
+    }
+    throw NSError(domain: "Speech fixture did not start", code: 1)
+}
+
+/// 使用测试 runner 的子进程协议检查关闭重入，以及字幕任务与直播任务的取消隔离。
+func checkSubtitleSpeech(directory: URL) async throws {
+    let folder = directory.appendingPathComponent("subtitle-speech-checks")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let file = folder.appendingPathComponent("source")
+    let worker = SpeechWorker(timeout: 5)
+    do {
+        // 首次启动前、已有进程的两次请求之间，都可能挂起在 UI 进度回调。
+        for stage in ["分析音频", "正在识别"] {
+            let pause = SubtitleSpeechPause()
+            let old = Task {
+                try await worker.transcribe(file: file, prompt: "shutdown-" + stage) { progress in
+                    if progress.hasPrefix(stage) { await pause.hold() }
+                }
+            }
+            do {
+                try await pause.waitUntilHeld()
+                await worker.shutdown()
+                let next = Task { try await worker.recognizeOnly(file: file, prompt: "after-" + stage) }
+                defer { next.cancel() }
+                await pause.release()
+                do {
+                    _ = try await old.value
+                    throw NSError(domain: "Shutdown allowed an old request to restart", code: 1)
+                } catch is CancellationError { }
+                try check(try await next.value.hasSuffix(":after-" + stage), "关闭后提交的新请求应等待旧请求释放锁，并正常完成")
+            } catch {
+                old.cancel()
+                await pause.release()
+                _ = try? await old.value
+                throw error
+            }
+        }
+
+        let live = Task { try await worker.recognizeOnly(file: file, prompt: "live-hold") }
+        defer { live.cancel() }
+        let livePID = try await waitForSpeechFixture(folder.appendingPathComponent("live-hold.started"))
+        let waitingSubtitle = Task { try await worker.recognizeSubtitles(file: file, prompt: "waiting-subtitle") }
+        defer { waitingSubtitle.cancel() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        waitingSubtitle.cancel()
+        do {
+            _ = try await waitingSubtitle.value
+            throw NSError(domain: "Waiting subtitle cancellation was ignored", code: 1)
+        } catch is CancellationError { }
+        try check(kill(Int32(livePID)!, 0) == 0, "取消等待中的字幕不能终止直播的识别进程")
+        try Data().write(to: folder.appendingPathComponent("live-hold.release"))
+        try check(try await live.value == livePID + ":live-hold", "字幕取消不能丢掉直播的识别结果")
+        let cues = try await worker.recognizeSubtitles(file: file, prompt: "subtitles-after-live")
+        try check(cues.count == 1 && cues[0].text == livePID + ":subtitles-after-live",
+                  "字幕应串行复用直播的健康进程，并保留字幕响应")
+
+        let subtitle = Task { try await worker.recognizeSubtitles(file: file, prompt: "subtitle-hold") }
+        defer { subtitle.cancel() }
+        let subtitlePID = try await waitForSpeechFixture(folder.appendingPathComponent("subtitle-hold.started"))
+        let followingLive = Task { try await worker.recognizeOnly(file: file, prompt: "live-after-subtitle") }
+        defer { followingLive.cancel() }
+        subtitle.cancel()
+        do {
+            _ = try await subtitle.value
+            throw NSError(domain: "Active subtitle cancellation was ignored", code: 1)
+        } catch is CancellationError { }
+        let resumed = try await followingLive.value
+        try check(resumed.hasSuffix(":live-after-subtitle") && !resumed.hasPrefix(subtitlePID + ":"),
+                  "取消正在识别的字幕应回收该进程，排队中的直播应在新进程继续")
+        try check(kill(Int32(subtitlePID)!, 0) != 0, "取消字幕后不能残留持有模型的工作进程")
+    } catch {
+        await worker.shutdown()
+        throw error
+    }
+    await worker.shutdown()
+    let independentFolder = folder.appendingPathComponent("independent-subtitles")
+    try FileManager.default.createDirectory(at: independentFolder, withIntermediateDirectories: true)
+    let shared = SpeechWorker.shared
+    let independent = Task {
+        try await shared.recognizeSubtitles(file: independentFolder.appendingPathComponent("source"), prompt: "subtitle-hold")
+    }
+    defer { independent.cancel() }
+    do {
+        let pid = try await waitForSpeechFixture(independentFolder.appendingPathComponent("subtitle-hold.started"))
+        let pipeline = LivePipeline(directory: independentFolder, configuration: LiveConfiguration())
+        await pipeline.stop()
+        try check(kill(Int32(pid)!, 0) == 0, "关闭本地 HTTP 服务不能终止独立字幕任务")
+        try Data().write(to: independentFolder.appendingPathComponent("subtitle-hold.release"))
+        let result = try await independent.value
+        try check(result.first?.text == pid + ":subtitle-hold", "停止直播后本地字幕仍应正常返回")
+    } catch {
+        independent.cancel()
+        await shared.shutdown()
+        _ = try? await independent.value
+        throw error
+    }
+    await shared.shutdown()
+}

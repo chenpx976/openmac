@@ -531,7 +531,7 @@ actor LivePipeline {
         notificationWorker?.cancel()
         worker = nil
         notificationWorker = nil
-        await SpeechWorker.shared.shutdown()
+        // 只取消直播自有任务；共享引擎可能正在为本地字幕工作，退出应用时再全局关闭。
     }
 
     func shutdown() async {

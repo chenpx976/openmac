@@ -1520,6 +1520,7 @@ private struct TranslationBridgeView: View {
 struct OpenMacView: View {
     @EnvironmentObject private var model: OpenMacAppModel
     @State private var selectedTab = 0
+    @StateObject private var subtitles = LocalSubtitlesModel()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1543,6 +1544,7 @@ struct OpenMacView: View {
                 Text("APIs").tag(0)
                 Text("Config").tag(1)
                 Text("消息转发").tag(2)
+                Text("本地字幕").tag(3)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -1559,6 +1561,8 @@ struct OpenMacView: View {
                 .frame(minHeight: 260)
             } else if selectedTab == 2 {
                 LiveSettingsView().frame(minHeight: 260)
+            } else if selectedTab == 3 {
+                LocalSubtitlesView(model: subtitles).frame(minHeight: 260)
             } else {
                 ConfigView()
                     .frame(minHeight: 260)

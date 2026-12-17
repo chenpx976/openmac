@@ -38,6 +38,7 @@ private final class OpenMacLifecycle: NSObject, NSApplicationDelegate {
             terminating = true
             Task {
                 await LivePipeline.shared.shutdown()
+                await SubtitleWorkerPool.shared.shutdown()
                 await SpeechTranscriber.shutdown()
                 sender.reply(toApplicationShouldTerminate: true)
             }

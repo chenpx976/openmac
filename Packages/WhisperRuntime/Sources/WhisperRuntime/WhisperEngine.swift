@@ -22,6 +22,31 @@ final class CancellationState: @unchecked Sendable {
     }
 }
 
+/// 仅在原生 segment 回调中取快照；突发切句最多每 250ms 复制一次完整字幕。
+final class SubtitleSegmentSnapshots {
+    private let duration: Double
+    private let onPartial: @Sendable (WhisperTranscript) -> Void
+    private var lastCount = 0
+    private var lastSnapshot = -TimeInterval.infinity
+
+    init(duration: Double, onPartial: @escaping @Sendable (WhisperTranscript) -> Void) {
+        self.duration = duration
+        self.onPartial = onPartial
+    }
+
+    func accept(segmentCount: Int, now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                segments: () -> [TranscribedSegment]) {
+        guard segmentCount > 0, segmentCount != lastCount, now - lastSnapshot >= 0.25 else { return }
+        lastCount = segmentCount
+        lastSnapshot = now
+        var snapshot = segments()
+        // 早期 token 可能尚无有效边界；最终归一化仍会照常报告时间戳错误。
+        guard (try? WhisperEngine.normalizeSubtitleSegments(&snapshot, duration: duration)) != nil,
+              !snapshot.isEmpty else { return }
+        onPartial(WhisperTranscript(segments: snapshot))
+    }
+}
+
 /// 进程内运行官方 whisper.cpp；actor 串行复用模型，避免重复加载和并发访问 C context。
 public actor WhisperEngine {
     public static let shared = WhisperEngine()
@@ -35,15 +60,21 @@ public actor WhisperEngine {
         modelPath = ""
     }
 
-    public nonisolated func transcribe(file: URL, model: URL, prompt: String, vadModel: URL? = nil) async throws -> WhisperTranscript {
+    /// 字幕增量是相对本音频的完整临时快照；回调运行于推理线程，耗时工作应另行调度。
+    public nonisolated func transcribe(file: URL, model: URL, prompt: String, vadModel: URL? = nil,
+                                      subtitleMode: Bool = false,
+                                      onPartial: (@Sendable (WhisperTranscript) -> Void)? = nil) async throws -> WhisperTranscript {
         let cancellation = CancellationState()
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            return try await run(file: file, model: model, prompt: prompt, vadModel: vadModel, cancellation: cancellation)
+            return try await run(file: file, model: model, prompt: prompt, vadModel: vadModel,
+                                 subtitleMode: subtitleMode, onPartial: onPartial, cancellation: cancellation)
         } onCancel: { cancellation.cancel() }
     }
 
-    private func run(file: URL, model: URL, prompt: String, vadModel: URL?, cancellation: CancellationState) throws -> WhisperTranscript {
+    private func run(file: URL, model: URL, prompt: String, vadModel: URL?, subtitleMode: Bool,
+                     onPartial: (@Sendable (WhisperTranscript) -> Void)?,
+                     cancellation: CancellationState) throws -> WhisperTranscript {
         try cancellation.check()
         if context == nil || modelPath != model.path {
             if let context { whisper_free(context); self.context = nil }
@@ -74,6 +105,12 @@ public actor WhisperEngine {
         options.print_realtime = false
         options.print_timestamps = false
         options.print_special = false
+        if subtitleMode {
+            options.token_timestamps = true
+            // whisper.cpp 按 UTF-8 字符计长度；中文无空格，不能只在单词空格边界切分。
+            options.max_len = 28
+            options.split_on_word = false
+        }
         options.vad = vadModel != nil
         options.vad_params.threshold = 0.4
         options.vad_params.min_speech_duration_ms = 150
@@ -84,6 +121,21 @@ public actor WhisperEngine {
             guard let pointer else { return false }
             return Unmanaged<CancellationState>.fromOpaque(pointer).takeUnretainedValue().shouldAbort
         }
+        let snapshots = subtitleMode ? onPartial.map {
+            SubtitleSegmentSnapshots(duration: Double(samples.count) / 16000, onPartial: $0)
+        } : nil
+        if let snapshots {
+            options.new_segment_callback_user_data = Unmanaged.passUnretained(snapshots).toOpaque()
+            options.new_segment_callback = { context, _, newCount, pointer in
+                guard newCount > 0, let context, let pointer else { return }
+                let snapshots = Unmanaged<SubtitleSegmentSnapshots>.fromOpaque(pointer).takeUnretainedValue()
+                snapshots.accept(segmentCount: Int(whisper_full_n_segments(context))) {
+                    WhisperEngine.readSegments(context: context)
+                }
+            }
+        }
+        // C 只持有裸指针，确保状态直到 whisper_full 返回后仍然存活。
+        defer { withExtendedLifetime(snapshots) {} }
         // C 参数中的字符串指针在整个推理期间保持有效，不使用临时 NSString 指针。
         let status = "zh".withCString { language in
             fittedPrompt.withCString { initialPrompt in
@@ -97,28 +149,96 @@ public actor WhisperEngine {
                 }
             }
         }
-        try Task.checkCancellation()
-        if cancellation.shouldAbort { throw failure("Whisper 识别超时") }
+        try cancellation.check()
         guard status == 0 else { throw failure("Whisper 识别失败（\(status)）") }
+        var segments = Self.readSegments(context: context)
+        guard subtitleMode || !segments.isEmpty else { throw failure("Whisper 未识别到有效文字") }
+        if subtitleMode {
+            try Self.normalizeSubtitleSegments(&segments, duration: Double(samples.count) / 16000)
+        }
+        return WhisperTranscript(segments: segments)
+    }
+
+    private static func readSegments(context: OpaquePointer) -> [TranscribedSegment] {
+        let count = whisper_full_n_segments(context)
+        let endToken = whisper_token_eot(context)
         var segments = [TranscribedSegment]()
-        for index in 0..<whisper_full_n_segments(context) {
+        segments.reserveCapacity(Int(count))
+        for index in 0..<count {
             guard let pointer = whisper_full_get_segment_text(context, index) else { continue }
             let text = String(cString: pointer)
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            let logProbabilities = (0..<whisper_full_n_tokens(context, index)).compactMap { tokenIndex -> Double? in
+            var logProbability = 0.0
+            var tokenCount = 0
+            for tokenIndex in 0..<whisper_full_n_tokens(context, index) {
                 let token = whisper_full_get_token_data(context, index, tokenIndex)
-                guard token.id < whisper_token_eot(context), token.p.isFinite else { return nil }
-                return log(max(Double(token.p), 1e-9))
+                guard token.id < endToken, token.p.isFinite else { continue }
+                logProbability += log(max(Double(token.p), 1e-9))
+                tokenCount += 1
             }
             segments.append(TranscribedSegment(
                 start: Double(whisper_full_get_segment_t0(context, index)) / 100,
                 end: Double(whisper_full_get_segment_t1(context, index)) / 100,
                 text: text,
-                meanLogProbability: logProbabilities.isEmpty ? -10 : logProbabilities.reduce(0, +) / Double(logProbabilities.count),
+                meanLogProbability: tokenCount == 0 ? -10 : logProbability / Double(tokenCount),
                 noSpeechProbability: Double(whisper_full_get_segment_no_speech_prob(context, index))))
         }
-        guard !segments.isEmpty else { throw failure("Whisper 未识别到有效文字") }
-        return WhisperTranscript(segments: segments)
+        return segments
+    }
+
+    /// token 对齐可能给多个文字相同的边界；合并到相邻有效区间，不能靠丢字获得合法字幕。
+    static func normalizeSubtitleSegments(_ segments: inout [TranscribedSegment], duration: Double) throws {
+        var count = 0
+        var leadingText = ""
+        var leadingLogProbability = 0.0
+        var leadingNoSpeechProbability = 0.0
+        for index in segments.indices {
+            let segment = segments[index]
+            guard !segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let clippedStart = max(0, min(duration, segment.start))
+            let clippedEnd = max(0, min(duration, segment.end))
+            guard segment.start.isFinite, segment.end.isFinite, clippedEnd > clippedStart else {
+                if count == 0 {
+                    leadingText += segment.text
+                    leadingLogProbability = min(leadingLogProbability, segment.meanLogProbability)
+                    leadingNoSpeechProbability = max(leadingNoSpeechProbability, segment.noSpeechProbability)
+                } else {
+                    let previous = segments[count - 1]
+                    segments[count - 1] = TranscribedSegment(start: previous.start, end: previous.end,
+                        text: previous.text + segment.text,
+                        meanLogProbability: min(previous.meanLogProbability, segment.meanLogProbability),
+                        noSpeechProbability: max(previous.noSpeechProbability, segment.noSpeechProbability))
+                }
+                continue
+            }
+            // 向外取整至毫秒，避免裁剪后的极短尾句在 SRT 中起止相同。
+            var start = (clippedStart * 1000).rounded(.down) / 1000
+            var end = (clippedEnd * 1000).rounded(.up) / 1000
+            var text = leadingText + segment.text
+            var logProbability = min(leadingLogProbability, segment.meanLogProbability)
+            var noSpeechProbability = max(leadingNoSpeechProbability, segment.noSpeechProbability)
+            leadingText = ""
+            leadingLogProbability = 0
+            leadingNoSpeechProbability = 0
+            // VAD 映射或 token 对齐产生重叠/回退时，合并时间范围并保持解码文本顺序。
+            while count > 0, start < segments[count - 1].end {
+                count -= 1
+                let previous = segments[count]
+                start = min(start, previous.start)
+                end = max(end, previous.end)
+                text = previous.text + text
+                logProbability = min(logProbability, previous.meanLogProbability)
+                noSpeechProbability = max(noSpeechProbability, previous.noSpeechProbability)
+            }
+            segments[count] = TranscribedSegment(start: start, end: end, text: text,
+                meanLogProbability: logProbability, noSpeechProbability: noSpeechProbability)
+            count += 1
+        }
+        guard leadingText.isEmpty else {
+            throw NSError(domain: "OpenMac.Whisper", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "Whisper 已识别文字，但未返回有效字幕时间戳，请重试"])
+        }
+        segments.removeSubrange(count...)
     }
 
     func pcmSamples(file url: URL, cancellation: CancellationState) throws -> [Float] {

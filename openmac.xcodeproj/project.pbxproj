@@ -17,6 +17,9 @@
 		B1B2C3D4E5F6000000000002 /* LiveSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1B2C3D4E5F6000000000012 /* LiveSettingsView.swift */; };
 		B1B2C3D4E5F6000000000003 /* LiveMultipart.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1B2C3D4E5F6000000000013 /* LiveMultipart.swift */; };
 		B1B2C3D4E5F6000000000004 /* SpeechChunks.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1B2C3D4E5F6000000000014 /* SpeechChunks.swift */; };
+		B1B2C3D4E5F6000000000005 /* LocalSubtitles.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1B2C3D4E5F6000000000015 /* LocalSubtitles.swift */; };
+		B1B2C3D4E5F6000000000006 /* SubtitleMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1B2C3D4E5F6000000000016 /* SubtitleMedia.swift */; };
+		B1B2C3D4E5F6000000000007 /* SubtitleRecognition.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1B2C3D4E5F6000000000017 /* SubtitleRecognition.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -31,6 +34,9 @@
 		B1B2C3D4E5F6000000000012 /* LiveSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveSettingsView.swift; sourceTree = "<group>"; };
 		B1B2C3D4E5F6000000000013 /* LiveMultipart.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveMultipart.swift; sourceTree = "<group>"; };
 		B1B2C3D4E5F6000000000014 /* SpeechChunks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechChunks.swift; sourceTree = "<group>"; };
+		B1B2C3D4E5F6000000000015 /* LocalSubtitles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalSubtitles.swift; sourceTree = "<group>"; };
+		B1B2C3D4E5F6000000000016 /* SubtitleMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubtitleMedia.swift; sourceTree = "<group>"; };
+		B1B2C3D4E5F6000000000017 /* SubtitleRecognition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubtitleRecognition.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -63,6 +69,9 @@
 				B1B2C3D4E5F6000000000012 /* LiveSettingsView.swift */,
 				B1B2C3D4E5F6000000000013 /* LiveMultipart.swift */,
 				B1B2C3D4E5F6000000000014 /* SpeechChunks.swift */,
+				B1B2C3D4E5F6000000000015 /* LocalSubtitles.swift */,
+				B1B2C3D4E5F6000000000016 /* SubtitleMedia.swift */,
+				B1B2C3D4E5F6000000000017 /* SubtitleRecognition.swift */,
 				A1B2C3D4E5F6000000000011 /* openmac.swift */,
 				A1B2C3D4E5F6000000000012 /* OpenMacCore.swift */,
 				A1B2C3D4E5F6000000000013 /* OpenMacServer_macOS.swift */,
@@ -160,6 +169,9 @@
 				B1B2C3D4E5F6000000000002 /* LiveSettingsView.swift in Sources */,
 				B1B2C3D4E5F6000000000003 /* LiveMultipart.swift in Sources */,
 				B1B2C3D4E5F6000000000004 /* SpeechChunks.swift in Sources */,
+				B1B2C3D4E5F6000000000005 /* LocalSubtitles.swift in Sources */,
+				B1B2C3D4E5F6000000000006 /* SubtitleMedia.swift in Sources */,
+				B1B2C3D4E5F6000000000007 /* SubtitleRecognition.swift in Sources */,
 				A1B2C3D4E5F6000000000001 /* openmac.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

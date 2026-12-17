@@ -249,6 +249,9 @@ enum SpeechTranscriber {
             throw APIRequestError.badRequest("语音时长必须在 0 至 1800 秒之间")
         }
         if usesQwen {
+            #if canImport(WhisperRuntime)
+            await WhisperEngine.shared.releaseModel()
+            #endif
             return try await SpeechWorker.qwen.recognizeOnly(file: file, prompt: prompt)
         }
         #if canImport(WhisperRuntime)
@@ -289,22 +292,85 @@ enum SpeechTranscriber {
     }
 }
 
+/// 时间戳来自识别引擎，始终相对于本次送入的音频文件。
+struct SpeechSubtitleCue: Codable, Sendable {
+    let start: Double
+    let end: Double
+    let text: String
+}
+
+#if canImport(WhisperRuntime)
+/// 推理回调只交接最新快照；JSON 编码和原子写盘在独立串行队列完成。
+private final class SubtitleProgressWriter: @unchecked Sendable {
+    private let url: URL
+    private let requestID: String
+    private let queue = DispatchQueue(label: "OpenMac.subtitle-progress")
+    private let lock = NSLock()
+    private var pending: WhisperTranscript?
+    private var scheduled = false
+    private var revision: UInt64 = 0
+
+    init?(request: SpeechWorker.Input) {
+        guard let url = request.progress, let requestID = request.requestID else { return nil }
+        self.url = url
+        self.requestID = requestID
+    }
+
+    func submit(_ transcript: WhisperTranscript) {
+        let schedule = lock.withLock {
+            pending = transcript
+            guard !scheduled else { return false }
+            scheduled = true
+            return true
+        }
+        if schedule { queue.async { self.flush() } }
+    }
+
+    private func flush() {
+        while let transcript = lock.withLock({ () -> WhisperTranscript? in
+            guard let transcript = pending else { scheduled = false; return nil }
+            pending = nil
+            return transcript
+        }) {
+            revision &+= 1
+            let cues = transcript.segments.map {
+                SpeechSubtitleCue(start: $0.start, end: $0.end, text: $0.text)
+            }
+            let partial = SpeechWorker.Partial(requestID: requestID, revision: revision, cues: cues)
+            // 临时预览写入失败不能替代最终识别结果或吞掉最终错误。
+            try? JSONEncoder().encode(partial).write(to: url, options: .atomic)
+        }
+    }
+
+    // handle 返回前排空写入，保证最终响应发布后没有旧请求继续写进度。
+    func finish() { queue.sync {} }
+}
+#endif
+
 /// 常驻子进程串行识别并复用模型。只有超时、取消、崩溃或关闭服务时才回收进程。
 /// 私有目录中的原子文件用于请求/响应，不让正文经过命令行或阻塞日志管道。
 actor SpeechWorker {
     static let shared = SpeechWorker()
     static let qwen = SpeechWorker(executable: SpeechTranscriber.qwenExecutable)
     struct Input: Codable {
-        enum Operation: String, Codable { case prepare, recognize }
+        enum Operation: String, Codable { case prepare, recognize, subtitles }
         let file: URL
         let prompt: String
         var operation: Operation = .recognize
         var startOffset: Double = 0
+        var progress: URL? = nil
+        var requestID: String? = nil
     }
     struct Output: Codable {
         var text: String? = nil
         var error: String? = nil
         var plan: SpeechChunks.Plan? = nil
+        var cues: [SpeechSubtitleCue]? = nil
+    }
+    struct Partial: Codable {
+        let requestID: String
+        let revision: UInt64
+        let cues: [SpeechSubtitleCue]
     }
     private struct Session {
         let process: Process
@@ -316,6 +382,8 @@ actor SpeechWorker {
     private let timeout: TimeInterval
     private var session: Session?
     private var busy = false
+    private var generation: UInt64 = 0
+    private var shutdowns = 0
 
     init(executable: URL? = Bundle.main.executableURL, timeout: TimeInterval = 600) {
         self.executable = executable
@@ -324,21 +392,16 @@ actor SpeechWorker {
 
     func transcribe(file: URL, prompt: String,
                     onProgress: @Sendable (String) async -> Void = { _ in }) async throws -> String {
-        // actor 在等待响应时允许重入；明确串行化，防止两条请求覆盖同一个输入文件。
-        while busy {
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
-        try Task.checkCancellation()
-        busy = true
+        let generation = try await acquire()
         defer { busy = false }
         await onProgress("分析音频与规划分段")
-        let prepared = try await request(Input(file: file, prompt: prompt, operation: .prepare))
+        let prepared = try await request(Input(file: file, prompt: prompt, operation: .prepare), generation: generation)
         guard let plan = prepared.plan, !plan.parts.isEmpty, plan.parts.count <= 12 else {
             throw APIRequestError.internalError("识别工作进程未返回有效的音频分段")
         }
         var texts = [String]()
         for part in plan.parts {
-            try Task.checkCancellation()
+            try checkGeneration(generation)
             let label = "第 \(part.index + 1)/\(plan.parts.count) 段（\(Int(part.start))–\(Int(part.start + part.duration)) 秒）"
             let cache = SpeechChunks.resultURL(plan: plan, part: part, prompt: prompt)
             do {
@@ -353,7 +416,8 @@ actor SpeechWorker {
                     continue
                 }
                 await onProgress("正在识别：" + label)
-                let result = try await request(Input(file: part.file, prompt: prompt, startOffset: part.start))
+                let result = try await request(Input(file: part.file, prompt: prompt, startOffset: part.start), generation: generation)
+                try checkGeneration(generation)
                 guard let text = result.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw APIRequestError.internalError("语音识别返回空文本")
                 }
@@ -366,6 +430,7 @@ actor SpeechWorker {
                                            detail: label + "识别失败：" + error.localizedDescription)
             }
         }
+        try checkGeneration(generation)
         let text = texts.joined(separator: "\n\n")
         guard !text.isEmpty else { throw APIRequestError.internalError("语音识别返回空文本") }
         return text
@@ -373,38 +438,97 @@ actor SpeechWorker {
 
     /// 原生 Qwen 辅助进程只负责单段识别；规划与缓存仍由外层统一处理。
     func recognizeOnly(file: URL, prompt: String) async throws -> String {
-        while busy { try await Task.sleep(nanoseconds: 50_000_000) }
-        try Task.checkCancellation()
-        busy = true
+        let generation = try await acquire()
         defer { busy = false }
-        let result = try await request(Input(file: file, prompt: prompt))
+        let result = try await request(Input(file: file, prompt: prompt), generation: generation)
+        try checkGeneration(generation)
         guard let text = result.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw APIRequestError.internalError("语音识别返回空文本")
         }
         return text
     }
 
-    /// 每次规划或单段识别都拥有独立硬期限，不能用整条音频的累计耗时误杀正常长任务。
-    private func request(_ input: Input) async throws -> Output {
+    /// 与普通识别共享常驻进程及串行锁；字幕保留真实时间戳，静音允许返回空列表。
+    func recognizeSubtitles(file: URL, prompt: String,
+                            onPartial: @escaping @Sendable ([SpeechSubtitleCue]) async -> Void = { _ in }) async throws -> [SpeechSubtitleCue] {
+        let generation = try await acquire()
+        defer { busy = false }
+        let result = try await request(Input(file: file, prompt: prompt, operation: .subtitles),
+                                       generation: generation, onPartial: onPartial)
+        try checkGeneration(generation)
+        guard let cues = result.cues else {
+            throw APIRequestError.internalError("字幕识别工作进程未返回时间戳")
+        }
+        return cues
+    }
+
+    private func checkGeneration(_ expected: UInt64) throws {
         try Task.checkCancellation()
-        if let previous = session, !previous.process.isRunning { await discard(previous) }
+        guard generation == expected else { throw CancellationError() }
+    }
+
+    private func acquire() async throws -> UInt64 {
+        let expected = generation
+        // 关闭前排队的请求一并失效；关闭后提交的请求等待旧任务与进程完全回收。
+        while busy || shutdowns > 0 {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            try checkGeneration(expected)
+        }
+        try checkGeneration(expected)
+        busy = true
+        return expected
+    }
+
+    /// 每次规划或单段识别都拥有独立硬期限，不能用整条音频的累计耗时误杀正常长任务。
+    private func request(_ input: Input, generation: UInt64,
+                         onPartial: (@Sendable ([SpeechSubtitleCue]) async -> Void)? = nil) async throws -> Output {
+        try checkGeneration(generation)
+        if let previous = session, !previous.process.isRunning {
+            await discard(previous)
+            try checkGeneration(generation)
+        }
         let current = try session ?? launch()
         session = current
+        var input = input
+        if input.operation == .subtitles, onPartial != nil {
+            let requestID = UUID().uuidString
+            input.requestID = requestID
+            input.progress = current.directory.appendingPathComponent(requestID + ".partial.json")
+        }
+        defer {
+            if let progress = input.progress { try? FileManager.default.removeItem(at: progress) }
+        }
+        var lastPartial: Data?
+        var lastRevision: UInt64 = 0
         let started = ProcessInfo.processInfo.systemUptime
         let result: Output
         do {
             try JSONEncoder().encode(input).write(to: current.input, options: .atomic)
             while !FileManager.default.fileExists(atPath: current.output.path) {
-                try Task.checkCancellation()
+                try checkGeneration(generation)
                 guard current.process.isRunning else {
                     throw APIRequestError.internalError("识别工作进程异常退出（\(current.process.terminationStatus)）")
                 }
                 if ProcessInfo.processInfo.systemUptime - started >= timeout {
                     throw APIRequestError.internalError("语音识别超时（工作进程已终止）")
                 }
+                if let progress = input.progress, let requestID = input.requestID, let onPartial,
+                   let data = try? Data(contentsOf: progress), data != lastPartial {
+                    lastPartial = data
+                    if let partial = try? JSONDecoder().decode(Partial.self, from: data),
+                       partial.requestID == requestID, partial.revision > lastRevision {
+                        lastRevision = partial.revision
+                        await onPartial(partial.cues)
+                        // UI 回调会让出 actor；关闭、取消以及后续请求不能借此复活旧任务。
+                        try checkGeneration(generation)
+                        if ProcessInfo.processInfo.systemUptime - started >= timeout {
+                            throw APIRequestError.internalError("语音识别超时（工作进程已终止）")
+                        }
+                    }
+                }
                 try await Task.sleep(nanoseconds: 50_000_000)
             }
-            try Task.checkCancellation()
+            try checkGeneration(generation)
             result = try JSONDecoder().decode(Output.self, from: Data(contentsOf: current.output))
             try FileManager.default.removeItem(at: current.output)
         } catch {
@@ -443,6 +567,9 @@ actor SpeechWorker {
     }
 
     func shutdown() async {
+        generation &+= 1
+        shutdowns += 1
+        defer { shutdowns -= 1 }
         if let current = session { await discard(current) }
     }
 
@@ -453,6 +580,33 @@ actor SpeechWorker {
         case .recognize:
             return Output(text: try await SpeechTranscriber.transcribeLocally(file: request.file,
                 prompt: request.prompt, startOffset: request.startOffset))
+        case .subtitles:
+            #if canImport(WhisperRuntime)
+            guard SpeechTranscriber.usesWhisper,
+                  FileManager.default.fileExists(atPath: SpeechTranscriber.vadModel.path) else {
+                throw APIRequestError.internalError("字幕需要 Whisper Turbo 和语音检测模型，请运行 scripts/install-whisper-model.sh")
+            }
+            let duration = try await AVURLAsset(url: request.file).load(.duration).seconds
+            guard duration.isFinite, duration > 0, duration <= 1800 else {
+                throw APIRequestError.badRequest("字幕分段时长必须在 0 至 1800 秒之间")
+            }
+            let prompt = request.prompt.isEmpty ? "简体中文，带标点的语音记录。" : request.prompt
+            await SpeechWorker.qwen.shutdown()
+            let writer = SubtitleProgressWriter(request: request)
+            defer { writer?.finish() }
+            let onPartial: (@Sendable (WhisperTranscript) -> Void)? = writer.map { writer in
+                { transcript in writer.submit(transcript) }
+            }
+            let transcript = try await WhisperEngine.shared.transcribe(file: request.file,
+                model: SpeechTranscriber.whisperModel, prompt: prompt,
+                vadModel: SpeechTranscriber.vadModel, subtitleMode: true, onPartial: onPartial)
+            let cues = transcript.segments.map { segment in
+                SpeechSubtitleCue(start: segment.start, end: segment.end, text: segment.text)
+            }
+            return Output(cues: cues)
+            #else
+            throw APIRequestError.internalError("当前应用未包含 Whisper 字幕引擎，请运行 scripts/install-whisper-model.sh 并安装支持 Whisper 的构建")
+            #endif
         }
     }
 
