@@ -174,8 +174,6 @@ actor SubtitleWorkerPool {
     private var available = [0, 1]
     private var waiters = [(id: UUID, continuation: CheckedContinuation<Int, Error>)]()
     private var stopped = false
-    private var extraUsed = false
-    private var idleShutdown: Task<Void, Never>?
 
     /// 注入两个独立 worker 供进程级检查使用；应用窗口始终使用 shared。
     init(primary: SpeechWorker = .shared, secondary: SpeechWorker = SpeechWorker()) {
@@ -188,7 +186,6 @@ actor SubtitleWorkerPool {
         defer { release(slot) }
         try Task.checkCancellation()
         guard !stopped else { throw CancellationError() }
-        if slot == 1 { extraUsed = true }
         let result = try await workers[slot].recognizeSubtitles(file: file, prompt: prompt, onPartial: onPartial)
         try Task.checkCancellation()
         guard !stopped else { throw CancellationError() }
@@ -200,8 +197,6 @@ actor SubtitleWorkerPool {
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             guard !stopped else { throw CancellationError() }
-            idleShutdown?.cancel()
-            idleShutdown = nil
             if !available.isEmpty { return available.removeFirst() }
             return try await withCheckedThrowingContinuation { continuation in
                 waiters.append((id, continuation))
@@ -222,34 +217,11 @@ actor SubtitleWorkerPool {
             // 单路始终优先复用主 worker，不能轮换两个槽导致额外加载模型。
             if slot == 0 { available.insert(slot, at: 0) }
             else { available.append(slot) }
-            scheduleIdleShutdown()
         } else { waiters.removeFirst().continuation.resume(returning: slot) }
-    }
-
-    private func scheduleIdleShutdown() {
-        guard available.count == 2, extraUsed else { return }
-        idleShutdown?.cancel()
-        idleShutdown = Task {
-            do { try await Task.sleep(nanoseconds: 60_000_000_000) }
-            catch { return }
-            await retireIdleWorker()
-        }
-    }
-
-    private func retireIdleWorker() async {
-        guard !stopped, !Task.isCancelled, available.count == 2, waiters.isEmpty else { return }
-        idleShutdown = nil
-        extraUsed = false
-        // shutdown 会 await；回收结束前不能让新请求取得即将被终止的 worker。
-        available.removeAll { $0 == 1 }
-        await workers[1].shutdown()
-        release(1)
     }
 
     func shutdown() async {
         stopped = true
-        idleShutdown?.cancel()
-        idleShutdown = nil
         let pending = waiters
         waiters.removeAll()
         for waiter in pending { waiter.continuation.resume(throwing: CancellationError()) }

@@ -347,7 +347,7 @@ private final class SubtitleProgressWriter: @unchecked Sendable {
 }
 #endif
 
-/// 常驻子进程串行识别并复用模型。只有超时、取消、崩溃或关闭服务时才回收进程。
+/// 子进程串行识别并复用模型，空闲超时或出现内存压力时在队列清空后回收。
 /// 私有目录中的原子文件用于请求/响应，不让正文经过命令行或阻塞日志管道。
 actor SpeechWorker {
     static let shared = SpeechWorker()
@@ -380,18 +380,27 @@ actor SpeechWorker {
     }
     private let executable: URL?
     private let timeout: TimeInterval
+    private let idleTimeout: Duration
+    private var idleTask: Task<Void, Never>?
+    private var pressureSource: DispatchSourceMemoryPressure?
+    private var pressurePending = false
+    private var requests = 0
     private var session: Session?
     private var busy = false
     private var generation: UInt64 = 0
     private var shutdowns = 0
 
-    init(executable: URL? = Bundle.main.executableURL, timeout: TimeInterval = 600) {
+    init(executable: URL? = Bundle.main.executableURL, timeout: TimeInterval = 600,
+         idleTimeout: Duration = .seconds(60)) {
         self.executable = executable
         self.timeout = timeout
+        self.idleTimeout = idleTimeout
     }
 
     func transcribe(file: URL, prompt: String,
                     onProgress: @Sendable (String) async -> Void = { _ in }) async throws -> String {
+        beginRequest()
+        defer { endRequest() }
         let generation = try await acquire()
         defer { busy = false }
         await onProgress("分析音频与规划分段")
@@ -438,6 +447,8 @@ actor SpeechWorker {
 
     /// 原生 Qwen 辅助进程只负责单段识别；规划与缓存仍由外层统一处理。
     func recognizeOnly(file: URL, prompt: String) async throws -> String {
+        beginRequest()
+        defer { endRequest() }
         let generation = try await acquire()
         defer { busy = false }
         let result = try await request(Input(file: file, prompt: prompt), generation: generation)
@@ -451,6 +462,8 @@ actor SpeechWorker {
     /// 与普通识别共享常驻进程及串行锁；字幕保留真实时间戳，静音允许返回空列表。
     func recognizeSubtitles(file: URL, prompt: String,
                             onPartial: @escaping @Sendable ([SpeechSubtitleCue]) async -> Void = { _ in }) async throws -> [SpeechSubtitleCue] {
+        beginRequest()
+        defer { endRequest() }
         let generation = try await acquire()
         defer { busy = false }
         let result = try await request(Input(file: file, prompt: prompt, operation: .subtitles),
@@ -465,6 +478,39 @@ actor SpeechWorker {
     private func checkGeneration(_ expected: UInt64) throws {
         try Task.checkCancellation()
         guard generation == expected else { throw CancellationError() }
+    }
+
+    // 从入队到退出（含等待中取消）都计入占用，避免两次 acquire 之间的空隙误触回收。
+    private func beginRequest() {
+        requests += 1
+        idleTask?.cancel()
+        idleTask = nil
+    }
+
+    private func endRequest() {
+        requests -= 1
+        guard requests == 0, session != nil else { return }
+        let delay = pressurePending ? Duration.zero : idleTimeout
+        idleTask = Task {
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled else { return }
+            await retireIfIdle()
+        }
+    }
+
+    func handleMemoryPressure(for directory: URL? = nil) async {
+        // 忽略已回收进程的延迟事件，避免误杀刚启动的进程。
+        guard let session, directory == nil || session.directory == directory else { return }
+        pressurePending = true
+        await retireIfIdle()
+    }
+
+    private func retireIfIdle() async {
+        guard requests == 0, let current = session else { return }
+        // 仅阻止新进程在旧进程退出前启动，不改变 generation，也不取消新请求。
+        shutdowns += 1
+        defer { shutdowns -= 1 }
+        await discard(current)
     }
 
     private func acquire() async throws -> UInt64 {
@@ -553,11 +599,24 @@ actor SpeechWorker {
         process.standardError = FileHandle.nullDevice
         do { try process.run() }
         catch { try? FileManager.default.removeItem(at: directory); throw error }
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .global())
+        source.setEventHandler { [weak self] in
+            Task { await self?.handleMemoryPressure(for: directory) }
+        }
+        pressureSource = source
+        source.activate()
         return Session(process: process, directory: directory)
     }
 
     private func discard(_ current: Session) async {
-        if session?.directory == current.directory { session = nil }
+        if session?.directory == current.directory {
+            session = nil
+            idleTask?.cancel()
+            idleTask = nil
+            pressureSource?.cancel()
+            pressureSource = nil
+            pressurePending = false
+        }
         // SIGKILL 不依赖 C/GPU 线程响应取消。等待系统回收后才清理请求文件。
         if current.process.isRunning { kill(current.process.processIdentifier, SIGKILL) }
         while current.process.isRunning {
