@@ -11,10 +11,11 @@ struct SubtitleUpdate: Sendable {
 enum SubtitleRecognition {
     static func recognize(plan: SpeechChunks.Plan, profile: String, concurrency: Int = 1,
                           onProgress: @escaping @Sendable (String) async -> Void,
+                          onRecognitionStart: @escaping @Sendable (Int) async -> Void = { _ in },
                           onUpdate: @escaping @Sendable (SubtitleUpdate) async -> Void = { _ in },
                           transcribe: @escaping @Sendable (URL, @escaping @Sendable ([SpeechSubtitleCue]) async -> Void) async throws -> [SpeechSubtitleCue]) async throws -> [SpeechSubtitleCue] {
         let cacheKey = SpeechChunks.digest(Data(profile.utf8))
-        let delivery = Delivery(onProgress: onProgress, onUpdate: onUpdate)
+        let delivery = Delivery(onProgress: onProgress, onRecognitionStart: onRecognitionStart, onUpdate: onUpdate)
         do {
             let result = try await withThrowingTaskGroup(of: SubtitleUpdate.self) { group in
                 var next = 0
@@ -75,7 +76,7 @@ enum SubtitleRecognition {
                 result = saved
                 await delivery.progress("已复用字幕：" + label)
             } else {
-                await delivery.progress("等待引擎 / 正在识别：" + label)
+                await delivery.progress("等待引擎 / 正在识别：" + label, starting: part.index)
                 try Task.checkCancellation()
                 result = try await transcribe(part.file) { partial in
                     guard !Task.isCancelled, valid(partial, duration: part.duration) else { return }
@@ -119,6 +120,7 @@ enum SubtitleRecognition {
     /// actor 在 await 回调时会重入，因此另用 FIFO 门闩保证回调完整串行。
     private actor Delivery {
         let onProgress: @Sendable (String) async -> Void
+        let onRecognitionStart: @Sendable (Int) async -> Void
         let onUpdate: @Sendable (SubtitleUpdate) async -> Void
         private var busy = false
         private var waiters = [CheckedContinuation<Void, Never>]()
@@ -126,15 +128,18 @@ enum SubtitleRecognition {
         private var closed = false
 
         init(onProgress: @escaping @Sendable (String) async -> Void,
+             onRecognitionStart: @escaping @Sendable (Int) async -> Void,
              onUpdate: @escaping @Sendable (SubtitleUpdate) async -> Void) {
             self.onProgress = onProgress
+            self.onRecognitionStart = onRecognitionStart
             self.onUpdate = onUpdate
         }
 
-        func progress(_ text: String) async {
+        func progress(_ text: String, starting index: Int? = nil) async {
             await acquire()
             defer { release() }
             guard !closed, !Task.isCancelled else { return }
+            if let index { await onRecognitionStart(index) }
             await onProgress(text)
         }
 

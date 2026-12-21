@@ -27,6 +27,7 @@ enum LocalSubtitles {
     enum Progress: Sendable {
         case message(String)
         case prepared([SpeechChunks.Part])
+        case recognizing(Int)
     }
 
     static func extract(file: URL, prompt: String, concurrency: Int,
@@ -46,7 +47,8 @@ enum LocalSubtitles {
             let vad = try FileManager.default.attributesOfItem(atPath: SpeechTranscriber.vadModel.path)
             let profile = "subtitles-v2:\(LivePipeline.speechVersion):\(model[.size] ?? ""):\(model[.modificationDate] ?? ""):\(vad[.size] ?? ""):\(vad[.modificationDate] ?? ""):\(prompt)"
             return try await SubtitleRecognition.recognize(plan: plan, profile: profile, concurrency: concurrency,
-                onProgress: report, onUpdate: onUpdate) { audio, onPartial in
+                onProgress: report, onRecognitionStart: { await onProgress(.recognizing($0)) },
+                onUpdate: onUpdate) { audio, onPartial in
                     try await SubtitleWorkerPool.shared.transcribe(file: audio, prompt: prompt, onPartial: onPartial)
                 }
         }
@@ -82,12 +84,43 @@ final class LocalSubtitlesModel: ObservableObject {
         let started = ProcessInfo.processInfo.systemUptime
         var finished: TimeInterval?
         var fraction = 0.0
+        private(set) var recognitionStarted: TimeInterval?
+        private var recognizing = Set<Int>()
+        private var recognizedSeconds = 0.0
+        private var remainingSeconds = 0.0
+
+        mutating func beginRecognition(_ index: Int) {
+            if recognitionStarted == nil { recognitionStarted = ProcessInfo.processInfo.systemUptime }
+            recognizing.insert(index)
+        }
+
+        mutating func measure(parts: [SpeechChunks.Part], updates: [Int: SubtitleUpdate]) {
+            // 双路回调可能乱序。缓存与静音只推进整体进度，速度仅采样实际送入引擎的音频。
+            var total = 0.0
+            var covered = 0.0
+            var recognized = 0.0
+            var remaining = 0.0
+            for part in parts {
+                total += part.duration
+                let snapshot = updates[part.index]
+                let end = snapshot?.cues.last?.end ?? part.start
+                let seconds = snapshot?.isFinal == true ? part.duration : min(part.duration, max(0, end - part.start))
+                covered += seconds
+                if recognizing.contains(part.index) { recognized += seconds }
+                if !part.silent { remaining += part.duration - seconds }
+            }
+            guard total > 0 else { return }
+            fraction = max(fraction, min(0.99, covered / total))
+            recognizedSeconds = recognized
+            remainingSeconds = remaining
+        }
 
         func elapsed(at now: TimeInterval) -> TimeInterval { max(0, (finished ?? now) - started) }
 
         func remaining(at now: TimeInterval) -> TimeInterval? {
-            guard finished == nil, fraction > 0, fraction < 1 else { return nil }
-            return elapsed(at: now) * (1 - fraction) / fraction
+            guard finished == nil, let recognitionStarted, now > recognitionStarted,
+                  recognizedSeconds > 0, remainingSeconds > 0 else { return nil }
+            return (now - recognitionStarted) * remainingSeconds / recognizedSeconds
         }
     }
 
@@ -184,10 +217,22 @@ final class LocalSubtitlesModel: ObservableObject {
 
     func start(file: URL) { start([Job(file: file)]) }
 
+    private func clearPreview() {
+        fileName = ""
+        cues = []
+        text = ""
+        previewText = ""
+        updates.removeAll(keepingCapacity: true)
+        isComplete = false
+        previewRevision += 1
+    }
+
     private func start(_ jobs: [Job]) {
         guard !running else { return }
         currentIndex = nil
         timing = nil
+        clearPreview()
+        status = "等待处理…"
         queue = jobs
         running = true
         let concurrency = concurrency
@@ -220,13 +265,8 @@ final class LocalSubtitlesModel: ObservableObject {
         let id = queue[index].id
         timing = Timing()
         parts = []
+        if !fileName.isEmpty { clearPreview() }
         fileName = file.lastPathComponent
-        cues = []
-        text = ""
-        previewText = ""
-        updates.removeAll(keepingCapacity: true)
-        isComplete = false
-        previewRevision += 1
         status = "正在读取音轨…"
         let scoped = file.startAccessingSecurityScopedResource()
         defer {
@@ -270,23 +310,14 @@ final class LocalSubtitlesModel: ObservableObject {
         switch value {
         case .message(let message): status = message
         case .prepared(let plan): parts = plan
+        case .recognizing(let index): timing?.beginRecognition(index)
         }
     }
 
     private func updatePreview(_ update: SubtitleUpdate, id: UUID) {
         guard accepts(id) else { return }
         updates[update.partIndex] = update
-        // 双路回调可能乱序。每段只计一次，临时字幕按本段内的时间估算。
-        let total = parts.reduce(0) { $0 + $1.duration }
-        if total > 0, let previous = timing?.fraction {
-            let covered = parts.reduce(0.0) { sum, part in
-                guard let snapshot = updates[part.index] else { return sum }
-                if snapshot.isFinal { return sum + part.duration }
-                let end = snapshot.cues.last?.end ?? part.start
-                return sum + min(part.duration, max(0, end - part.start))
-            }
-            timing?.fraction = max(previous, min(0.99, covered / total))
-        }
+        timing?.measure(parts: parts, updates: updates)
         rebuildPreview()
     }
 
@@ -419,7 +450,7 @@ struct LocalSubtitlesView: View {
     private func progress(_ timing: LocalSubtitlesModel.Timing) -> some View {
         TimelineView(.animation(minimumInterval: 1, paused: timing.finished != nil)) { _ in
             let now = ProcessInfo.processInfo.systemUptime
-            let remaining = timing.remaining(at: now).map(duration) ?? "估算中"
+            let remaining = timing.remaining(at: now).map { duration(ceil($0)) } ?? "估算中"
             VStack(alignment: .leading, spacing: 4) {
                 ProgressView(value: timing.fraction)
                 HStack {

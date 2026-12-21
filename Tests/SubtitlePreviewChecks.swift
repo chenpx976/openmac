@@ -75,6 +75,7 @@ func checkSubtitlePreview(directory: URL) async throws {
     try check(!completed.running && completed.isComplete && completed.text == first.text && completed.previewText == first.text,
               "完成后必须使用最终文本，清除临时状态与旧快照")
     try await checkSubtitleBatch(directory: directory)
+    try await checkCachedSubtitleTiming(directory: directory)
     try checkSubtitleHistoryAndLongPreview(directory: directory)
 }
 
@@ -125,6 +126,7 @@ private func checkSubtitleBatch(directory: URL) async throws {
         ]))
         await update(SubtitleUpdate(partIndex: 2, cues: [], isFinal: true))
         await update(SubtitleUpdate(partIndex: 1, cues: [], isFinal: true))
+        await progress(.recognizing(0))
         let partial = SubtitleUpdate(partIndex: 0, cues: [
             SpeechSubtitleCue(start: 1, end: 10, text: "当前临时")
         ], isFinal: false)
@@ -144,13 +146,23 @@ private func checkSubtitleBatch(directory: URL) async throws {
     try check(model.queue[1].error?.contains("坏音轨") == true && model.text == "当前临时",
               "保留失败原因，拒绝前一文件的迟到回调")
     try check(!model.importDroppedFiles(files), "运行期间不得替换队列")
-    guard let timing = model.timing else { throw NSError(domain: "缺少批量字幕计时", code: 1) }
-    try check(timing.fraction == 0.5 && timing.remaining(at: timing.started + 20) == 20,
-              "静音与空字幕按整段计入，临时快照按段内进度计入，重复回调不能重复计时")
+    guard let timing = model.timing, let started = timing.recognitionStarted else {
+        throw NSError(domain: "缺少批量字幕计时", code: 1)
+    }
+    try check(timing.fraction == 0.5 && abs((timing.remaining(at: started + 20) ?? 0) - 100) < 0.001,
+              "静音和缓存仅推进覆盖率。实际识别 10 秒音频用时 20 秒，剩余 50 秒音频应估算为 100 秒")
     await control.release(1)
     for _ in 0..<200 where model.running { try await Task.sleep(nanoseconds: 10_000_000) }
     try check(!model.running && model.queue[2].state == .completed && model.timing?.fraction == 1 &&
               model.timing?.finished != nil && model.text == cue.text, "完成后停止计时并显示最终结果")
+
+    try check(model.importDroppedFiles(files), "完成后可开启新队列")
+    model.cancel()
+    try check(model.fileName.isEmpty && model.text.isEmpty && model.cues.isEmpty && model.previewText.isEmpty &&
+              !model.isComplete && model.timing == nil, "启动后立即取消不能保留上批预览或导出状态")
+    for _ in 0..<200 where model.running { try await Task.sleep(nanoseconds: 10_000_000) }
+    try check(await probe.files == files && !model.running && model.queue.allSatisfy { $0.state == .cancelled },
+              "同轮取消不应调用处理器")
 
     let cancelled = LocalSubtitlesModel(historyRoot: root) { _, _, _, update in
         try await LocalSubtitles.withPreparedMedia(file: audio, root: root) { _ in
@@ -170,6 +182,42 @@ private func checkSubtitleBatch(directory: URL) async throws {
     try maintenance.acquireForMaintenance()
     try check(!cancelled.running && cancelled.queue.map(\.state) == [.cancelled, .cancelled, .cancelled] &&
               cancelled.text == cue.text && !cancelled.isComplete, "取消应停止后续文件并保留当前部分导出")
+}
+
+@MainActor
+private func checkCachedSubtitleTiming(directory: URL) async throws {
+    let root = directory.appendingPathComponent("cached-timing")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let parts = [
+        SpeechChunks.Part(index: 0, file: root.appendingPathComponent("0.caf"), start: 0, duration: 89, silent: false),
+        SpeechChunks.Part(index: 1, file: root.appendingPathComponent("1.caf"), start: 89, duration: 10, silent: true),
+        SpeechChunks.Part(index: 2, file: root.appendingPathComponent("2.caf"), start: 99, duration: 1, silent: false)
+    ]
+    let seed = SpeechChunks.Plan(key: "timing", directory: root, parts: [parts[0]])
+    _ = try await SubtitleRecognition.recognize(plan: seed, profile: "timing", onProgress: { _ in }) { _, _ in [] }
+    let plan = SpeechChunks.Plan(key: seed.key, directory: root, parts: parts)
+    let control = SubtitlePreviewControl()
+    let model = LocalSubtitlesModel(historyRoot: root) { _, _, progress, update in
+        await progress(.prepared(parts))
+        return try await SubtitleRecognition.recognize(plan: plan, profile: "timing", onProgress: { _ in },
+            onRecognitionStart: { await progress(.recognizing($0)) }, onUpdate: update) { file, _ in
+                try check(file == parts[2].file, "只应识别未命中缓存的非静音片段")
+                await control.reach(1)
+                try await control.wait(for: 1, release: true)
+                return []
+            }
+    }
+    defer { model.cancel() }
+    model.start(file: root.appendingPathComponent("cached.mp3"))
+    try await control.wait(for: 1)
+    guard let timing = model.timing, let started = timing.recognitionStarted else {
+        throw NSError(domain: "未收到实际识别开始回调", code: 1)
+    }
+    try check(timing.fraction == 0.99 && timing.remaining(at: started + 10) == nil,
+              "缓存与静音覆盖 99% 但仍在等待引擎时，预计剩余时间必须显示估算中")
+    await control.release(1)
+    for _ in 0..<200 where model.running { try await Task.sleep(nanoseconds: 10_000_000) }
+    try check(model.isComplete, "续跑最后一段应能完成")
 }
 
 @MainActor
