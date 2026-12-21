@@ -183,6 +183,8 @@ func checkSubtitleMedia(directory: URL) async throws {
     }
     try check(actualFrames == longFrames, "长媒体分段不能丢失、复制或额外添加帧")
 
+    try await checkHistoryMaintenance(file: long, root: root, plan: longPlan)
+
     // 原生 composition 带 1.5 秒前导静音和 1.5 秒中间空 edit。
     let tone = folder.appendingPathComponent("tone.caf")
     try writeSubtitleFixture(tone, rate: 16000, frames: 16000) { _ in 0.25 }
@@ -210,4 +212,83 @@ func checkSubtitleMedia(directory: URL) async throws {
                   "音轨起点和内部间隙必须保留在媒体时间轴，不能压缩静音")
     }
     try check(gapFrames == 80000, "带空 edit 的音轨应保留原始五秒时间轴")
+}
+
+private func checkHistoryMaintenance(file: URL, root: URL, plan: SpeechChunks.Plan) async throws {
+    let manager = FileManager.default
+    let part = plan.parts[1]
+    let audio = part.file.deletingLastPathComponent()
+    // 模拟只有根清单、没有别名和代次时间轴的旧缓存。
+    try manager.removeItem(at: audio.appendingPathComponent("timeline.json"))
+    let cue = SpeechSubtitleCue(start: 1, end: 2, text: "第二段内容")
+    for profile in ["A", "AB"] {
+        try JSONEncoder().encode([cue]).write(to: audio.appendingPathComponent("subtitles-\(profile)-1.json"))
+    }
+    let unknown = audio.appendingPathComponent("用户保留.caf")
+    try Data([1]).write(to: unknown)
+    let outside = file.deletingLastPathComponent().appendingPathComponent("audio-outside")
+    try manager.createDirectory(at: outside, withIntermediateDirectories: true)
+    let external = outside.appendingPathComponent("part-0.caf")
+    try Data([1]).write(to: external)
+    let linked = root.appendingPathComponent("link")
+    try manager.createSymbolicLink(at: linked, withDestinationURL: outside)
+    try JSONEncoder().encode(SpeechChunks.Plan(key: "link", directory: linked, parts: [
+        SpeechChunks.Part(index: 0, file: external, start: 0, duration: 3, silent: false)
+    ])).write(to: outside.appendingPathComponent("plan.json"))
+
+    let before = try SubtitleHistory.usage(root: root)
+    try check(before.audio > 0 && before.subtitles > 0, "应分别统计共享音频及字幕")
+    let entries = try SubtitleHistory.entries(root: root)
+    try check(entries.count == 2 && entries.allSatisfy { $0.matches("第二段") && $0.completedParts == 1 },
+              "应搜索到各配置的部分字幕")
+    let original = entries.first { $0.id.hasSuffix("subtitles-A") }!
+    try SubtitleHistory.rename(original, to: " 我的课程 ", root: root)
+    try JSONEncoder().encode("新文件名.mp4").write(to: plan.directory.appendingPathComponent("source-name.json"))
+    let renamed = try SubtitleHistory.entries(root: root)
+    try check(Set(renamed.map(\.name)) == ["我的课程", "新文件名.mp4"], "续跑及其他配置不能覆盖别名")
+    let stale = Result { try SubtitleHistory.delete(original, root: root) }
+    if case .success = stale { try check(false, "过期的删除确认不得生效") }
+
+    let gate = SubtitleMediaGate()
+    let task = Task {
+        let (_, lease) = try await SubtitleMedia.prepareForRecognition(file: file, root: root)
+        defer { withExtendedLifetime(lease) {} }
+        await gate.pause()
+        try Task.checkCancellation()
+    }
+    await gate.waitUntilReached()
+    let busy = Result { try SubtitleHistory.clearAudio(root: root) }
+    task.cancel()
+    await gate.release()
+    do { try await task.value; try check(false, "识别任务必须可取消") } catch is CancellationError {}
+    if case .success = busy { try check(false, "识别仍在使用时不得清理") }
+    try check(try SubtitleHistory.usage(root: root).audio == before.audio, "锁冲突不能部分清理")
+
+    try SubtitleHistory.clearAudio(root: root)
+    let cleared = try SubtitleHistory.usage(root: root)
+    try check(cleared.audio == 0 && cleared.subtitles == before.subtitles, "只清理音频，保留所有配置的字幕")
+    try check([external, unknown, file].allSatisfy { manager.fileExists(atPath: $0.path) },
+              "不得通过符号链接、未知文件或源文件越界删除")
+    let archived = try SubtitleHistory.entries(root: root)
+    try check(archived.count == 2 && archived.allSatisfy { $0.cues.map(\.start) == [part.start + 1] },
+              "没有 CAF 时仍应恢复部分字幕的原始时间")
+    let restored = try await SubtitleMedia.prepare(file: file, root: root)
+    try check(restored.parts[1].file == part.file && manager.fileExists(atPath: part.file.path),
+              "时间轴相同的主动清理应可续跑")
+    // 重新准备时若切点改变，不能把旧字幕套用到新音频的同序号片段上。
+    try SubtitleHistory.clearAudio(root: root)
+    var shifted = plan.parts
+    shifted[1] = SpeechChunks.Part(index: 1, file: part.file, start: part.start + 0.5,
+                                   duration: part.duration - 0.5, silent: false)
+    let previous = SpeechChunks.Plan(key: plan.key, directory: plan.directory, parts: shifted)
+    try JSONEncoder().encode(previous).write(to: plan.directory.appendingPathComponent("plan.json"), options: .atomic)
+    let replaced = try await SubtitleMedia.prepare(file: file, root: root)
+    try check(replaced.parts[1].file != part.file, "切点变化必须采用新代次")
+    let history = try SubtitleHistory.entries(root: root)
+    try check(history.count == 2 && history.allSatisfy { $0.cues.map(\.start) == [part.start + 1.5] },
+              "重建音频代次后必须保留旧时间轴")
+    try SubtitleHistory.delete(history.first { $0.matches("我的课程") }!, root: root)
+    let remaining = try SubtitleHistory.entries(root: root)
+    try check(remaining.count == 1 && remaining[0].id.hasSuffix("subtitles-AB")
+              && manager.fileExists(atPath: replaced.parts[1].file.path), "删除必须限于确认的字幕配置")
 }

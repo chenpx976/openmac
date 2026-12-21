@@ -15,13 +15,19 @@ enum SubtitleMedia {
     }
 
     /// 同一媒体跨窗口/进程串行准备；进程退出会释放锁，下一次可安全清理遗留临时目录。
-    private final class CacheLease {
+    final class CacheLease: Sendable {
         private let descriptor: Int32
 
         init(directory: URL) throws {
             descriptor = open(directory.appendingPathComponent(".prepare.lock").path,
-                              O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+                              O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
             guard descriptor >= 0 else { throw Failure(message: "无法锁定媒体准备缓存（\(errno)）") }
+        }
+
+        func acquireForMaintenance() throws {
+            guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+                throw Failure(message: "媒体正在使用中，请稍后重试")
+            }
         }
 
         func acquire() async throws {
@@ -75,6 +81,15 @@ enum SubtitleMedia {
         root: URL = LiveConfiguration.directory.appendingPathComponent("local-subtitles"),
         onProgress: @escaping @Sendable (String) async -> Void = { _ in }
     ) async throws -> SpeechChunks.Plan {
+        try await prepareForRecognition(file: file, root: root, onProgress: onProgress).0
+    }
+
+    /// 识别方必须持有租约直至最后一个分段写入，防止其他窗口清理正在读取的音频。
+    static func prepareForRecognition(
+        file: URL,
+        root: URL = LiveConfiguration.directory.appendingPathComponent("local-subtitles"),
+        onProgress: @escaping @Sendable (String) async -> Void = { _ in }
+    ) async throws -> (SpeechChunks.Plan, CacheLease) {
         let cancellation = Cancellation()
         // 摘要、PCM 扫描和磁盘读写均不继承调用方的 MainActor。
         let worker = Task.detached(priority: .userInitiated) {
@@ -97,7 +112,7 @@ enum SubtitleMedia {
     private static func prepareInBackground(
         file: URL, root: URL, cancellation: Cancellation,
         onProgress: @Sendable (String) async -> Void
-    ) async throws -> SpeechChunks.Plan {
+    ) async throws -> (SpeechChunks.Plan, CacheLease) {
         try Task.checkCancellation()
         await onProgress("正在计算媒体内容摘要…")
         let key = version + "-" + (try SpeechChunks.fileDigest(file))
@@ -116,7 +131,7 @@ enum SubtitleMedia {
         if let saved = try cachedPlan(key: key, directory: directory) {
             await onProgress("已复用音频准备缓存（\(saved.parts.count) 段）")
             try Task.checkCancellation()
-            return saved
+            return (saved, lease)
         }
 
         let generation = UUID().uuidString
@@ -144,7 +159,7 @@ enum SubtitleMedia {
         let plan = try publish(proposed, temporary: temporary, completed: completed)
         await onProgress("音频准备完成（\(plan.parts.count) 段）")
         try Task.checkCancellation()
-        return plan
+        return (plan, lease)
     }
 
     private static func padTimeline(
@@ -174,34 +189,84 @@ enum SubtitleMedia {
     private static func publish(
         _ plan: SpeechChunks.Plan, temporary: URL, completed: URL
     ) throws -> SpeechChunks.Plan {
-        // 所有读取方持有媒体锁：先写清单再原子移动音频，崩溃只会留下可清理的 .prepare 目录，
-        // 不会产生无法区分是已发布还是未发布的 audio 代次；已有代次可能仍在识别，必须保留。
+        let manifest = plan.directory.appendingPathComponent("plan.json")
+        if let previous = readPlan(manifest, directory: plan.directory), previous.key == plan.key,
+           let audio = previous.parts.first?.file.deletingLastPathComponent() {
+            // 旧缓存只有一份根清单。切换代次之前先给旧字幕保留独立的原始时间轴。
+            try JSONEncoder().encode(previous).write(to: audio.appendingPathComponent("timeline.json"), options: .atomic)
+            let marker = audio.appendingPathComponent(".audio-cleared")
+            if regularFile(marker), previous.parts.count == plan.parts.count,
+               zip(previous.parts, plan.parts).allSatisfy({ old, new in
+                   old.start == new.start && old.duration == new.duration && old.silent == new.silent
+               }) {
+                // 仅恢复主动清理且切点完全一致的音频。中途退出时保留标记，下次可重试。
+                for (old, new) in zip(previous.parts, plan.parts) {
+                    try Task.checkCancellation()
+                    let source = temporary.appendingPathComponent(new.file.lastPathComponent)
+                    guard rename(source.path, old.file.path) == 0 else {
+                        throw Failure(message: "无法恢复分段音频（\(errno)）")
+                    }
+                }
+                try FileManager.default.removeItem(at: marker)
+                return previous
+            }
+        }
         try Task.checkCancellation()
-        try JSONEncoder().encode(plan).write(to: plan.directory.appendingPathComponent("plan.json"), options: .atomic)
-        try Task.checkCancellation()
+        let data = try JSONEncoder().encode(plan)
+        try data.write(to: temporary.appendingPathComponent("timeline.json"), options: .atomic)
         try FileManager.default.moveItem(at: temporary, to: completed)
+        try data.write(to: manifest, options: .atomic)
         return plan
     }
 
     private static func privateDirectory(_ url: URL) throws {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
+        guard realDirectory(url) else { throw Failure(message: "缓存路径不是有效目录") }
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+    }
+
+    static func realDirectory(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])).map {
+            $0.isDirectory == true && $0.isSymbolicLink == false
+        } ?? false
+    }
+
+    static func regularFile(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])).map {
+            $0.isRegularFile == true && $0.isSymbolicLink == false
+        } ?? false
+    }
+
+    // 清单中的 URL 来自磁盘，只允许本媒体下同一个真实代次中的标准分段文件。
+    static func readPlan(_ url: URL, directory: URL) -> SpeechChunks.Plan? {
+        guard regularFile(url), let data = try? Data(contentsOf: url),
+              let plan = try? JSONDecoder().decode(SpeechChunks.Plan.self, from: data),
+              plan.directory.isFileURL, plan.directory.standardizedFileURL.path == directory.standardizedFileURL.path,
+              let audio = plan.parts.first?.file.deletingLastPathComponent(),
+              audio.isFileURL, audio.lastPathComponent.hasPrefix("audio-"),
+              audio.deletingLastPathComponent().path == plan.directory.path, realDirectory(audio),
+              plan.directory.resolvingSymlinksInPath().path == directory.resolvingSymlinksInPath().path
+        else { return nil }
+        for (index, part) in plan.parts.enumerated() {
+            guard part.index == index, part.file.isFileURL, part.file.deletingLastPathComponent().path == audio.path,
+                  ["part-\(index).caf", "\(index).caf"].contains(part.file.lastPathComponent),
+                  part.start >= 0, part.duration > 0, part.start + part.duration < 1e12 else { return nil }
+        }
+        return plan
     }
 
     private static func cachedPlan(key: String, directory: URL) throws -> SpeechChunks.Plan? {
         do {
-            let data = try Data(contentsOf: directory.appendingPathComponent("plan.json"))
-            let plan = try JSONDecoder().decode(SpeechChunks.Plan.self, from: data)
-            guard plan.key == key, plan.directory.standardizedFileURL == directory,
-                  !plan.parts.isEmpty else { return nil }
+            guard let plan = readPlan(directory.appendingPathComponent("plan.json"), directory: directory),
+                  plan.key == key else { return nil }
             var nextFrame: AVAudioFramePosition = 0
             for (index, part) in plan.parts.enumerated() {
                 try Task.checkCancellation()
                 guard part.index == index, part.start.isFinite, part.duration.isFinite,
                       part.start >= 0, part.duration > 0,
                       part.file.standardizedFileURL.path.hasPrefix(directory.path + "/"),
-                      FileManager.default.isReadableFile(atPath: part.file.path) else { return nil }
+                      regularFile(part.file) else { return nil }
                 let audio = try AVAudioFile(forReading: part.file, commonFormat: .pcmFormatFloat32,
                                             interleaved: false)
                 guard audio.processingFormat.sampleRate == sampleRate,
