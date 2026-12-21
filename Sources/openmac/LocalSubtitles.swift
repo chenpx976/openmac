@@ -327,69 +327,6 @@ final class LocalSubtitlesModel: ObservableObject {
     }
 }
 
-/// 从已发布的音频代次恢复字幕；不同识别配置的缓存不能混为一个结果。
-enum SubtitleHistory {
-    struct Entry: Identifiable, Sendable {
-        let id: String
-        let name: String
-        let date: Date
-        let cues: [SpeechSubtitleCue]
-        let completedParts: Int
-        let totalParts: Int
-
-        var label: String {
-            "\(name) · \(date.formatted(date: .abbreviated, time: .shortened)) · \(completedParts)/\(totalParts) 段"
-        }
-    }
-
-    static func entries(root: URL = LiveConfiguration.directory.appendingPathComponent("local-subtitles")) throws -> [Entry] {
-        guard FileManager.default.fileExists(atPath: root.path) else { return [] }
-        var entries = [Entry]()
-        for directory in try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
-            guard let data = try? Data(contentsOf: directory.appendingPathComponent("plan.json")),
-                  let plan = try? JSONDecoder().decode(SpeechChunks.Plan.self, from: data),
-                  !plan.parts.isEmpty else { continue }
-            let name = (try? Data(contentsOf: directory.appendingPathComponent("source-name.json")))
-                .flatMap { try? JSONDecoder().decode(String.self, from: $0) }
-                ?? "历史音视频 \(plan.key.suffix(8))"
-            let audioDirectories = Set(plan.parts.map { $0.file.deletingLastPathComponent() })
-            var profiles = Set<String>()
-            for audio in audioDirectories {
-                guard audio.standardizedFileURL.path.hasPrefix(directory.standardizedFileURL.path + "/") else { continue }
-                for file in (try? FileManager.default.contentsOfDirectory(at: audio, includingPropertiesForKeys: nil)) ?? [] {
-                    let stem = file.deletingPathExtension().lastPathComponent
-                    if file.pathExtension == "json", stem.hasPrefix("subtitles-"), let dash = stem.lastIndex(of: "-") {
-                        profiles.insert(String(stem[..<dash]))
-                    }
-                }
-            }
-            for profile in profiles {
-                var cues = [SpeechSubtitleCue]()
-                var completed = 0
-                var date = Date.distantPast
-                for part in plan.parts.sorted(by: { $0.index < $1.index }) {
-                    guard part.file.standardizedFileURL.path.hasPrefix(directory.standardizedFileURL.path + "/") else { continue }
-                    if part.silent { completed += 1; continue }
-                    let file = part.file.deletingLastPathComponent().appendingPathComponent("\(profile)-\(part.index).json")
-                    guard let data = try? Data(contentsOf: file),
-                          let saved = try? JSONDecoder().decode([SpeechSubtitleCue].self, from: data),
-                          saved.allSatisfy({ $0.start.isFinite && $0.end.isFinite && $0.start >= 0 && $0.end > $0.start && $0.end <= part.duration + 0.001 })
-                    else { continue }
-                    completed += 1
-                    if let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate {
-                        date = max(date, modified)
-                    }
-                    cues += saved.map { SpeechSubtitleCue(start: part.start + $0.start, end: part.start + $0.end, text: $0.text) }
-                }
-                guard completed > 0 else { continue }
-                entries.append(Entry(id: plan.key + ":" + profile, name: name, date: date,
-                                     cues: cues, completedParts: completed, totalParts: plan.parts.count))
-            }
-        }
-        return entries.sorted { $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }
-    }
-}
-
 /// 原生文本布局负责长文档高度与滚动，避免单个 SwiftUI Text 超长时出现空白。
 struct SubtitleTextPreview: NSViewRepresentable {
     let text: String
@@ -442,6 +379,7 @@ struct SubtitleTextPreview: NSViewRepresentable {
 
 struct LocalSubtitlesView: View {
     @ObservedObject var model: LocalSubtitlesModel
+    @State private var showsHistory = false
     @State private var isDropTargeted = false
     @State private var followsPreview = true
 
@@ -496,15 +434,8 @@ struct LocalSubtitlesView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("本地音视频字幕").font(.headline)
-            HStack {
-                Menu("历史记录（\(model.history.count)）") {
-                    if model.history.isEmpty { Text("暂无已保存字幕") }
-                    ForEach(model.history) { entry in
-                        Button(entry.label) { model.openHistory(entry) }
-                    }
-                }.disabled(model.running)
-                Button("刷新历史") { Task { await model.refreshHistory() } }
-            }
+            Button("历史记录（\(model.history.count)）") { showsHistory = true }
+                .sheet(isPresented: $showsHistory) { SubtitleHistoryView(model: model) }
             if !model.historyError.isEmpty {
                 Text(model.historyError).font(.caption).foregroundStyle(.red)
             }

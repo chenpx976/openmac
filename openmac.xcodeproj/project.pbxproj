@@ -20,6 +20,7 @@
 		B1B2C3D4E5F6000000000005 /* LocalSubtitles.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1B2C3D4E5F6000000000015 /* LocalSubtitles.swift */; };
 		B1B2C3D4E5F6000000000006 /* SubtitleMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1B2C3D4E5F6000000000016 /* SubtitleMedia.swift */; };
 		B1B2C3D4E5F6000000000007 /* SubtitleRecognition.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1B2C3D4E5F6000000000017 /* SubtitleRecognition.swift */; };
+		B1B2C3D4E5F6000000000008 /* SubtitleHistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1B2C3D4E5F6000000000018 /* SubtitleHistoryView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -37,6 +38,7 @@
 		B1B2C3D4E5F6000000000015 /* LocalSubtitles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalSubtitles.swift; sourceTree = "<group>"; };
 		B1B2C3D4E5F6000000000016 /* SubtitleMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubtitleMedia.swift; sourceTree = "<group>"; };
 		B1B2C3D4E5F6000000000017 /* SubtitleRecognition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubtitleRecognition.swift; sourceTree = "<group>"; };
+		B1B2C3D4E5F6000000000018 /* SubtitleHistoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubtitleHistoryView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -72,6 +74,7 @@
 				B1B2C3D4E5F6000000000015 /* LocalSubtitles.swift */,
 				B1B2C3D4E5F6000000000016 /* SubtitleMedia.swift */,
 				B1B2C3D4E5F6000000000017 /* SubtitleRecognition.swift */,
+				B1B2C3D4E5F6000000000018 /* SubtitleHistoryView.swift */,
 				A1B2C3D4E5F6000000000011 /* openmac.swift */,
 				A1B2C3D4E5F6000000000012 /* OpenMacCore.swift */,
 				A1B2C3D4E5F6000000000013 /* OpenMacServer_macOS.swift */,
@@ -172,6 +175,7 @@
 				B1B2C3D4E5F6000000000005 /* LocalSubtitles.swift in Sources */,
 				B1B2C3D4E5F6000000000006 /* SubtitleMedia.swift in Sources */,
 				B1B2C3D4E5F6000000000007 /* SubtitleRecognition.swift in Sources */,
+				B1B2C3D4E5F6000000000008 /* SubtitleHistoryView.swift in Sources */,
 				A1B2C3D4E5F6000000000001 /* openmac.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

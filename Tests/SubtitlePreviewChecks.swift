@@ -199,7 +199,7 @@ private func checkSubtitleHistoryAndLongPreview(directory: URL) throws {
     try JSONEncoder().encode("课程.mp4").write(to: folder.appendingPathComponent("source-name.json"))
     try check(try SubtitleHistory.entries(root: root).allSatisfy { $0.name == "课程.mp4" },
               "新记录应显示原始文件名")
-    let model = LocalSubtitlesModel()
+    let model = LocalSubtitlesModel(historyRoot: root)
     model.openHistory(partial)
     try check(!model.isComplete && model.cues.count == 2 && model.text.contains(cue.text),
               "打开部分历史应立即支持复制和部分字幕导出")
