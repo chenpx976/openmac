@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import AVFoundation
 
 private actor SubtitlePreviewControl {
     private var phase = 0
@@ -23,7 +24,7 @@ func checkSubtitlePreview(directory: URL) async throws {
     let control = SubtitlePreviewControl()
     let first = SpeechSubtitleCue(start: 1, end: 2, text: "前段完成。")
     let second = SpeechSubtitleCue(start: 241, end: 242, text: "后段完成。")
-    let model = LocalSubtitlesModel { _, concurrency, _, update in
+    let model = LocalSubtitlesModel(historyRoot: directory) { _, concurrency, _, update in
         try check(concurrency == 2, "预览任务应使用用户选择的并发数")
         await update(SubtitleUpdate(partIndex: 1, cues: [SpeechSubtitleCue(start: 241, end: 242, text: "后段临时")], isFinal: false))
         await control.reach(1)
@@ -60,7 +61,7 @@ func checkSubtitlePreview(directory: URL) async throws {
         throw error
     }
 
-    let completed = LocalSubtitlesModel { _, _, _, update in
+    let completed = LocalSubtitlesModel(historyRoot: directory) { _, _, _, update in
         await update(SubtitleUpdate(partIndex: 0, cues: [SpeechSubtitleCue(start: 1, end: 2, text: "临时旧内容")], isFinal: false))
         await update(SubtitleUpdate(partIndex: 0, cues: [first], isFinal: true))
         return [first]
@@ -73,7 +74,102 @@ func checkSubtitlePreview(directory: URL) async throws {
     }
     try check(!completed.running && completed.isComplete && completed.text == first.text && completed.previewText == first.text,
               "完成后必须使用最终文本，清除临时状态与旧快照")
+    try await checkSubtitleBatch(directory: directory)
     try checkSubtitleHistoryAndLongPreview(directory: directory)
+}
+
+private actor BatchProbe {
+    var files = [URL]()
+    var previousUpdate: (@Sendable (SubtitleUpdate) async -> Void)?
+
+    func record(_ file: URL, update: @escaping @Sendable (SubtitleUpdate) async -> Void) {
+        files.append(file)
+        if previousUpdate == nil { previousUpdate = update }
+    }
+}
+
+@MainActor
+private func checkSubtitleBatch(directory: URL) async throws {
+    let root = directory.appendingPathComponent("batch")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let files = ["A.MP3", "B.mp4", "C.mp3"].map { root.appendingPathComponent($0) }
+    for file in files { try Data().write(to: file) }
+    // 使用真实准备流程，模拟识别失败与取消，验证两条退出路径都归还缓存锁。
+    let audio = root.appendingPathComponent("lease.caf")
+    do {
+        let format = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16000)!
+        buffer.frameLength = buffer.frameCapacity
+        buffer.floatChannelData![0].initialize(repeating: 0.1, count: Int(buffer.frameLength))
+        let writer = try AVAudioFile(forWriting: audio, settings: format.settings)
+        try writer.write(from: buffer)
+    }
+    let plan = try await SubtitleMedia.prepare(file: audio, root: root)
+    let probe = BatchProbe()
+    let control = SubtitlePreviewControl()
+    let cue = SpeechSubtitleCue(start: 1, end: 2, text: "当前字幕")
+    let model = LocalSubtitlesModel(historyRoot: root) { file, concurrency, progress, update in
+        try check(concurrency == 1, "批量识别应保留单路设置")
+        await probe.record(file, update: update)
+        if file == files[0] { return [cue] }
+        if file == files[1] {
+            return try await LocalSubtitles.withPreparedMedia(file: audio, root: root) { _ in
+                throw APIRequestError.badRequest("坏音轨")
+            }
+        }
+        try SubtitleMedia.CacheLease(directory: plan.directory).acquireForMaintenance()
+        await progress(.prepared([
+            SpeechChunks.Part(index: 0, file: file, start: 0, duration: 60, silent: false),
+            SpeechChunks.Part(index: 1, file: file, start: 60, duration: 20, silent: true),
+            SpeechChunks.Part(index: 2, file: file, start: 80, duration: 20, silent: false)
+        ]))
+        await update(SubtitleUpdate(partIndex: 2, cues: [], isFinal: true))
+        await update(SubtitleUpdate(partIndex: 1, cues: [], isFinal: true))
+        let partial = SubtitleUpdate(partIndex: 0, cues: [
+            SpeechSubtitleCue(start: 1, end: 10, text: "当前临时")
+        ], isFinal: false)
+        await update(partial)
+        await update(partial)
+        await probe.previousUpdate?(SubtitleUpdate(partIndex: 0, cues: [cue], isFinal: true))
+        await control.reach(1)
+        try await control.wait(for: 1, release: true)
+        return [cue]
+    }
+    defer { model.cancel() }
+    try check(!model.importDroppedFiles([root]), "不能导入文件夹")
+    try check(model.importDroppedFiles(files + [root]), "混合批次应接受其中的有效文件")
+    try await control.wait(for: 1)
+    try check(await probe.files == files && model.queue.map(\.state) == [.completed, .failed, .processing, .failed],
+              "按序处理，失败或非法项目不影响其他文件")
+    try check(model.queue[1].error?.contains("坏音轨") == true && model.text == "当前临时",
+              "保留失败原因，拒绝前一文件的迟到回调")
+    try check(!model.importDroppedFiles(files), "运行期间不得替换队列")
+    guard let timing = model.timing else { throw NSError(domain: "缺少批量字幕计时", code: 1) }
+    try check(timing.fraction == 0.5 && timing.remaining(at: timing.started + 20) == 20,
+              "静音与空字幕按整段计入，临时快照按段内进度计入，重复回调不能重复计时")
+    await control.release(1)
+    for _ in 0..<200 where model.running { try await Task.sleep(nanoseconds: 10_000_000) }
+    try check(!model.running && model.queue[2].state == .completed && model.timing?.fraction == 1 &&
+              model.timing?.finished != nil && model.text == cue.text, "完成后停止计时并显示最终结果")
+
+    let cancelled = LocalSubtitlesModel(historyRoot: root) { _, _, _, update in
+        try await LocalSubtitles.withPreparedMedia(file: audio, root: root) { _ in
+            await update(SubtitleUpdate(partIndex: 0, cues: [cue], isFinal: true))
+            await control.reach(2)
+            try await control.wait(for: 2, release: true)
+            return []
+        }
+    }
+    defer { cancelled.cancel() }
+    try check(cancelled.importDroppedFiles(files), "可批量拖入")
+    try await control.wait(for: 2)
+    let maintenance = try SubtitleMedia.CacheLease(directory: plan.directory)
+    try check((try? maintenance.acquireForMaintenance()) == nil, "识别期间应拒绝缓存清理")
+    cancelled.cancel()
+    for _ in 0..<200 where cancelled.running { try await Task.sleep(nanoseconds: 10_000_000) }
+    try maintenance.acquireForMaintenance()
+    try check(!cancelled.running && cancelled.queue.map(\.state) == [.cancelled, .cancelled, .cancelled] &&
+              cancelled.text == cue.text && !cancelled.isComplete, "取消应停止后续文件并保留当前部分导出")
 }
 
 @MainActor
