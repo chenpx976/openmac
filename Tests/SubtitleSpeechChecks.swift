@@ -38,6 +38,48 @@ private func waitForSpeechExit(_ pid: String) async throws {
     throw NSError(domain: "空闲识别进程未被回收", code: 1)
 }
 
+private func waitForSpeechQueue(_ worker: SpeechWorker) async throws {
+    for _ in 0..<100 {
+        if await worker.waitingRequestCount > 0 { return }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    throw NSError(domain: "请求未进入识别等待队列", code: 1)
+}
+
+private func checkBusySpeechPressure(directory: URL) async throws {
+    let folder = directory.appendingPathComponent("pressure")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let file = folder.appendingPathComponent("source")
+    // 普通空闲期限远长于退出检查的 2 秒上限，避免超时回收掩盖压力事件丢失。
+    let worker = SpeechWorker(timeout: 5, idleTimeout: .seconds(60))
+    do {
+        let warm = try await worker.recognizeOnly(file: file, prompt: "warm")
+        let subtitle = Task { try await worker.recognizeSubtitles(file: file, prompt: "subtitle-hold") }
+        defer { subtitle.cancel() }
+        let pid = try await waitForSpeechFixture(folder.appendingPathComponent("subtitle-hold.started"))
+        try check(warm == pid + ":warm", "空闲超时前应复用已有进程")
+        let live = Task { try await worker.recognizeOnly(file: file, prompt: "live-hold") }
+        defer { live.cancel() }
+        try await waitForSpeechQueue(worker)
+        await worker.handleMemoryPressure()
+        try Data().write(to: folder.appendingPathComponent("subtitle-hold.release"))
+        try check(try await subtitle.value.first?.text == pid + ":subtitle-hold", "内存压力不能打断字幕")
+        let livePID = try await waitForSpeechFixture(folder.appendingPathComponent("live-hold.started"))
+        try check(livePID == pid, "有直播排队时不能在请求间回收模型")
+        try Data().write(to: folder.appendingPathComponent("live-hold.release"))
+        try check(try await live.value == pid + ":live-hold", "排队直播应正常完成")
+        try await waitForSpeechExit(pid)
+
+        let restarted = try await worker.transcribe(file: file, prompt: "restart")
+        let nextPID = String(restarted.prefix { $0 != ":" })
+        try check(nextPID != pid && restarted.hasSuffix(":restart"), "压力回收后直播应自动重启")
+    } catch {
+        await worker.shutdown()
+        throw error
+    }
+    await worker.shutdown()
+}
+
 private func checkSpeechRetirement(directory: URL) async throws {
     let folder = directory.appendingPathComponent("idle")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -49,25 +91,38 @@ private func checkSpeechRetirement(directory: URL) async throws {
         defer { subtitle.cancel() }
         let pid = try await waitForSpeechFixture(folder.appendingPathComponent("subtitle-hold.started"))
         try check(warm == pid + ":warm", "空闲超时前应复用已有进程")
-        let live = Task { try await worker.recognizeOnly(file: file, prompt: "live-hold") }
-        defer { live.cancel() }
         try await Task.sleep(for: .milliseconds(450))
-        await worker.handleMemoryPressure()
         try Data().write(to: folder.appendingPathComponent("subtitle-hold.release"))
-        try check(try await subtitle.value.first?.text == pid + ":subtitle-hold", "旧定时器和内存压力不能打断字幕")
-        let livePID = try await waitForSpeechFixture(folder.appendingPathComponent("live-hold.started"))
-        try check(livePID == pid, "有直播排队时不能在请求间回收模型")
-        try Data().write(to: folder.appendingPathComponent("live-hold.release"))
-        try check(try await live.value == pid + ":live-hold", "排队直播应正常完成")
+        try check(try await subtitle.value.first?.text == pid + ":subtitle-hold", "旧定时器不能打断字幕")
         try await waitForSpeechExit(pid)
-
-        let restarted = try await worker.transcribe(file: file, prompt: "restart")
-        let nextPID = String(restarted.prefix { $0 != ":" })
-        try check(nextPID != pid && restarted.hasSuffix(":restart"), "压力回收后直播应自动重启")
-        try await waitForSpeechExit(nextPID)
         let cues = try await worker.recognizeSubtitles(file: file, prompt: "after-idle")
         try check(cues.first?.text.hasSuffix(":after-idle") == true, "空闲回收后字幕应自动重启")
     } catch {
+        await worker.shutdown()
+        throw error
+    }
+    await worker.shutdown()
+}
+
+private func checkEnqueueDuringRetirement(file: URL) async throws {
+    let pause = SubtitleSpeechPause()
+    let worker = SpeechWorker(timeout: 5, beforeIdleTermination: { await pause.hold() })
+    let first = try await worker.recognizeOnly(file: file, prompt: "before")
+    let pid = String(first.prefix { $0 != ":" })
+    let retirement = Task { await worker.handleMemoryPressure() }
+    do {
+        try await pause.waitUntilHeld()
+        let next = Task { try await worker.recognizeOnly(file: file, prompt: "during") }
+        defer { next.cancel() }
+        try await waitForSpeechQueue(worker)
+        try check(kill(Int32(pid)!, 0) == 0, "新请求入队时旧进程应仍在回收中")
+        await pause.release()
+        await retirement.value
+        let result = try await next.value
+        try check(result.hasSuffix(":during") && !result.hasPrefix(pid + ":"), "回收期间入队应等待新进程并完成")
+    } catch {
+        await pause.release()
+        await retirement.value
         await worker.shutdown()
         throw error
     }
@@ -79,7 +134,9 @@ func checkSubtitleSpeech(directory: URL) async throws {
     let folder = directory.appendingPathComponent("subtitle-speech-checks")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     let file = folder.appendingPathComponent("source")
+    try await checkBusySpeechPressure(directory: folder)
     try await checkSpeechRetirement(directory: folder)
+    try await checkEnqueueDuringRetirement(file: file)
     let worker = SpeechWorker(timeout: 5)
     do {
         // 首次启动前、已有进程的两次请求之间，都可能挂起在 UI 进度回调。

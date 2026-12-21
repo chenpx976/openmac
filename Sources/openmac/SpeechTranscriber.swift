@@ -381,6 +381,7 @@ actor SpeechWorker {
     private let executable: URL?
     private let timeout: TimeInterval
     private let idleTimeout: Duration
+    private let beforeIdleTermination: (@Sendable () async -> Void)?
     private var idleTask: Task<Void, Never>?
     private var pressureSource: DispatchSourceMemoryPressure?
     private var pressurePending = false
@@ -391,11 +392,15 @@ actor SpeechWorker {
     private var shutdowns = 0
 
     init(executable: URL? = Bundle.main.executableURL, timeout: TimeInterval = 600,
-         idleTimeout: Duration = .seconds(60)) {
+         idleTimeout: Duration = .seconds(60),
+         beforeIdleTermination: (@Sendable () async -> Void)? = nil) {
         self.executable = executable
         self.timeout = timeout
         self.idleTimeout = idleTimeout
+        self.beforeIdleTermination = beforeIdleTermination
     }
+
+    var waitingRequestCount: Int { requests - (busy ? 1 : 0) }
 
     func transcribe(file: URL, prompt: String,
                     onProgress: @Sendable (String) async -> Void = { _ in }) async throws -> String {
@@ -510,7 +515,7 @@ actor SpeechWorker {
         // 仅阻止新进程在旧进程退出前启动，不改变 generation，也不取消新请求。
         shutdowns += 1
         defer { shutdowns -= 1 }
-        await discard(current)
+        await discard(current, beforeTermination: beforeIdleTermination)
     }
 
     private func acquire() async throws -> UInt64 {
@@ -608,7 +613,7 @@ actor SpeechWorker {
         return Session(process: process, directory: directory)
     }
 
-    private func discard(_ current: Session) async {
+    private func discard(_ current: Session, beforeTermination: (@Sendable () async -> Void)? = nil) async {
         if session?.directory == current.directory {
             session = nil
             idleTask?.cancel()
@@ -617,6 +622,8 @@ actor SpeechWorker {
             pressureSource = nil
             pressurePending = false
         }
+        // 允许检查在旧会话已摘除、进程尚未退出的窗口内提交新请求。
+        if let beforeTermination { await beforeTermination() }
         // SIGKILL 不依赖 C/GPU 线程响应取消。等待系统回收后才清理请求文件。
         if current.process.isRunning { kill(current.process.processIdentifier, SIGKILL) }
         while current.process.isRunning {
