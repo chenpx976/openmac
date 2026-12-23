@@ -1,14 +1,24 @@
 ![logo](./assets/AppIcon128.png)
 
-# OpenMac
+# OpenMac Live
 
-OpenMac 是一个 macOS 本地工具，提供音视频字幕、直播消息识别与转发，以及基于系统能力的 HTTP API。
+OpenMac Live 基于 [echosoar/openmac](https://github.com/echosoar/openmac) 独立维护，沿用 [MIT 许可](LICENSE)。这是一个 macOS 本地工具，提供音视频字幕、直播消息识别与转发，以及基于系统能力的 HTTP API。
 
 - **本地字幕**：导入 MP3 / MP4，生成带时间戳的字幕，支持增量预览、历史记录、断点续跑和 TXT / SRT 导出。
 - **消息接收与转发**：接收文字、图片和音频，完成中文 OCR、语音转写与 Markdown 导出，可选发送 Bark 通知。
 - **本地 HTTP API**：提供 OCR、翻译、网页内容获取、网页搜索、人脸检测、二维码/条形码识别和文字转语音。
 
 ## 安装与启动
+
+### 下载 Apple Silicon 版本
+
+从 [GitHub Releases](https://github.com/chenpx976/openmac/releases/latest) 下载 DMG 或 ZIP，解压或打开磁盘映像后将 `OpenMac Live.app` 拖入应用程序目录。两种格式包含同一应用。可在下载目录运行 `shasum -a 256 OpenMac-Live-*.dmg` 或 `shasum -a 256 OpenMac-Live-*.zip`，与该版本的 `SHA256SUMS` 对照。
+
+发布包使用临时签名（ad hoc），未经 Apple 公证，macOS 可能阻止直接打开。请核对来源和校验值，也可选择从源码构建。包内包含 Whisper 框架和 Qwen 辅助进程，模型权重需单独下载。使用字幕时请在对应版本的源码目录执行 `bash scripts/install-whisper-model.sh`。使用直播 Qwen 识别时执行 `bash scripts/install-qwen-model.sh`。已安装的模型可复用。
+
+详见 [更新日志](CHANGELOG.md) 和 [构建与发布](DEVELOPMENT.md)。
+
+### 从源码安装
 
 主应用需要 **macOS 13.3+、Xcode 26+**。Qwen 识别引擎需要 Apple Silicon 和 macOS 14+；原生翻译 API 需要 macOS 15+。
 

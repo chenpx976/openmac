@@ -18,12 +18,12 @@ struct OpenMacApp: App {
     @StateObject private var model = OpenMacAppModel()
 
     var body: some Scene {
-        WindowGroup("OpenMac", id: "settings") {
+        WindowGroup("OpenMac Live", id: "settings") {
             OpenMacView()
                 .environmentObject(model)
         }
         .windowResizability(.contentSize)
-        MenuBarExtra("OpenMac", systemImage: "antenna.radiowaves.left.and.right") {
+        MenuBarExtra("OpenMac Live", systemImage: "antenna.radiowaves.left.and.right") {
             OpenMacMenu().environmentObject(model)
         }
     }
@@ -58,7 +58,7 @@ private struct OpenMacMenu: View {
         }
         Toggle("本地服务", isOn: Binding(get: { model.isEnabled }, set: { model.toggleServer($0) }))
         Divider()
-        Button("退出 OpenMac") { NSApp.terminate(nil) }
+        Button("退出 OpenMac Live") { NSApp.terminate(nil) }
     }
 }
 #else

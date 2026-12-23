@@ -185,9 +185,11 @@ struct UpdateInfo: Equatable {
 /// Fetches the latest release from GitHub and parses its version from the
 /// release name/title (e.g. "OpenMac 0.1.0" -> "0.1.0").
 enum UpdateChecker {
-    static let releasesPageURL = "https://github.com/echosoar/openmac/releases"
+    static let repository = "chenpx976/openmac"
+    static let repositoryURL = URL(string: "https://github.com/\(repository)")!
+    static let releasesPageURL = repositoryURL.appendingPathComponent("releases").absoluteString
 
-    private static let apiURL = URL(string: "https://api.github.com/repos/echosoar/openmac/releases/latest")!
+    private static let apiURL = URL(string: "https://api.github.com/repos/\(repository)/releases/latest")!
 
     /// The running app's marketing version (`CFBundleShortVersionString`),
     /// falling back to `0.0.0` when unavailable.
@@ -1525,7 +1527,7 @@ struct OpenMacView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Text("OpenMac")
+                Text("OpenMac Live")
                     .font(.headline)
                 Spacer()
                 TextField("Port", text: $model.portText)
@@ -1599,7 +1601,7 @@ struct OpenMacView: View {
 private struct ConfigView: View {
     @EnvironmentObject private var model: OpenMacAppModel
 
-    private let repoURL = URL(string: "https://github.com/echosoar/openmac")!
+    private let repoURL = UpdateChecker.repositoryURL
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -1668,7 +1670,7 @@ private struct ConfigView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button(action: { NSWorkspace.shared.open(repoURL) }) {
-                    Text("https://github.com/echosoar/openmac")
+                    Text(repoURL.absoluteString)
                         .underline()
                         .foregroundColor(.accentColor)
                 }
