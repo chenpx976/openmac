@@ -2,7 +2,8 @@
 # 构建独立的 Apple Silicon 发布包，不替换本机已安装应用。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ $(uname -m) == arm64 ]] || { echo '需要 Apple Silicon' >&2; exit 1; }
+# 在 Intel 和 Apple Silicon 主机上均明确构建 arm64，避免按宿主机架构打包。
+target=(-destination 'generic/platform=macOS' ARCHS=arm64 ONLY_ACTIVE_ARCH=NO)
 version=$(<version.txt)
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 name="OpenMac-Live-$version-arm64"
@@ -16,12 +17,12 @@ helpers="$app/Contents/Helpers"
 licenses="$app/Contents/Resources/Licenses"
 
 xcodebuild -project openmac.xcodeproj -scheme openmac -configuration Release \
-  -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/live \
+  "${target[@]}" -derivedDataPath .build/live \
   CODE_SIGNING_ALLOWED=NO build
 (
   cd Packages/QwenRuntime
   xcodebuild -scheme OpenMacQwenWorker -configuration Release \
-    -destination 'platform=macOS,arch=arm64' -derivedDataPath ../../.build/qwen \
+    "${target[@]}" -derivedDataPath ../../.build/qwen \
     -clonedSourcePackagesDirPath .build -onlyUsePackageVersionsFromResolvedFile \
     -jobs 4 CODE_SIGNING_ALLOWED=NO build
 )

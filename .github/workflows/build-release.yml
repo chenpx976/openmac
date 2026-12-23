@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   check:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -30,12 +30,12 @@ jobs:
       - name: Build application
         run: >-
           xcodebuild -project openmac.xcodeproj -scheme openmac -configuration Debug
-          -destination 'platform=macOS,arch=arm64' CODE_SIGNING_ALLOWED=NO build
+          -destination 'platform=macOS,arch=x86_64' CODE_SIGNING_ALLOWED=NO build
 
   package:
     needs: check
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4

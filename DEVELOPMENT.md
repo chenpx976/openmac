@@ -21,7 +21,7 @@ xcodebuild -project openmac.xcodeproj -scheme openmac -configuration Debug CODE_
 
 ## 验证与打包
 
-在 Apple Silicon、Xcode 26 或更新版本上执行以下命令。首次构建需网络下载 Swift 包及 Whisper 框架，Qwen 需要 Metal 工具链。
+使用 Xcode 26 或更新版本执行以下命令。GitHub Actions 在 Intel macOS 上运行回归测试，并交叉编译 arm64 安装包。安装包的实际运行和 Qwen 推理需要 Apple Silicon。首次构建需网络下载 Swift 包及 Whisper 框架，Qwen 需要 Metal 工具链。
 
 ```bash
 bash scripts/test-live.sh
