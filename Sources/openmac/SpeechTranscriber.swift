@@ -167,12 +167,22 @@ enum SpeechTranscriber {
         return false
         #endif
     }
-    static var engineName: String {
-        if usesQwen { return "Qwen3-ASR 1.7B · MLX" }
-        if usesWhisper { return "Whisper Turbo Q5_0 · Metal" }
-        if #available(macOS 26.0, *), Speech.SpeechTranscriber.isAvailable { return "系统长音频识别" }
-        return "系统语音识别"
+    private static let qwenName = "Qwen3-ASR 1.7B · MLX"
+
+    static func engineName(magpie: Bool) -> String {
+        var engines = [String]()
+        if magpie { engines.append("Magpie") }
+        if usesQwen { engines.append(qwenName) }
+        engines.append("Apple")
+        return engines.joined(separator: " → ")
     }
+
+    static func profile(magpie: Bool) -> String {
+        // 保留关闭 Magpie 时已有的 Qwen 缓存。瞬时网络失败不改变策略键。
+        let local = usesQwen ? qwenName : "Apple Speech"
+        return magpie ? MagpieSpeech.model + ":" + local : local
+    }
+
     static func shutdown() async {
         await SpeechWorker.shared.shutdown()
         await SpeechWorker.qwen.shutdown()
@@ -236,55 +246,61 @@ enum SpeechTranscriber {
         }
     }
 
-    /// 旧系统分成最多 50 秒的小段；新系统使用完整音频上下文。
-    static func transcribe(file: URL, prompt: String = "",
+    static func transcribe(file: URL, prompt: String = "", magpie: Bool = false,
                            onProgress: @Sendable (String) async -> Void = { _ in }) async throws -> String {
-        try await SpeechWorker.shared.transcribe(file: file, prompt: prompt, onProgress: onProgress)
+        try await SpeechWorker.shared.transcribe(file: file, prompt: prompt, magpie: magpie, onProgress: onProgress)
     }
 
-    static func transcribeLocally(file: URL, prompt: String = "", startOffset: Double = 0) async throws -> String {
+    static func transcribeLive(file: URL, prompt: String = "", magpie: Bool) async throws -> String {
         let asset = AVURLAsset(url: file)
         let duration = try await asset.load(.duration).seconds
         guard duration.isFinite, duration > 0, duration <= 1800 else {
             throw APIRequestError.badRequest("语音时长必须在 0 至 1800 秒之间")
         }
-        if usesQwen {
-            #if canImport(WhisperRuntime)
-            await WhisperEngine.shared.releaseModel()
-            #endif
-            return try await SpeechWorker.qwen.recognizeOnly(file: file, prompt: prompt)
-        }
         #if canImport(WhisperRuntime)
-        if usesWhisper {
-            let hint = prompt.isEmpty ? "简体中文，带标点的语音记录。" : prompt
-            guard FileManager.default.fileExists(atPath: vadModel.path) else {
-                throw APIRequestError.internalError("缺少语音检测模型，请运行 scripts/install-whisper-model.sh")
-            }
-            let transcript = try await WhisperEngine.shared.transcribe(file: file, model: whisperModel, prompt: hint, vadModel: vadModel)
-            return transcript.offset(by: startOffset).text
-        }
+        await WhisperEngine.shared.releaseModel()
         #endif
-        if #available(macOS 26.0, *), Speech.SpeechTranscriber.isAvailable {
-            return try await transcribeModern(file: file, duration: duration)
+        return try await LiveSpeechRoute.run(
+            magpie: magpie ? { try await MagpieSpeech.transcribe(file: file) } : nil,
+            qwen: usesQwen ? { try await SpeechWorker.qwen.recognizeOnly(file: file, prompt: prompt) } : nil,
+            apple: { try await transcribeApple(file: file, duration: duration) })
+    }
+
+    static func exportAudio(_ asset: AVURLAsset, to destination: URL, range: CMTimeRange? = nil) async throws {
+        guard let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+            throw APIRequestError.internalError("无法解码语音")
         }
-        var texts = [String]()
-        for start in stride(from: 0.0, to: duration, by: 50.0) {
-            try Task.checkCancellation()
-            guard let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
-                throw APIRequestError.internalError("无法解码语音")
-            }
-            let chunk = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
-            defer { try? FileManager.default.removeItem(at: chunk) }
-            export.outputURL = chunk
+        export.metadata = []
+        if let range { export.timeRange = range }
+        if #available(macOS 15.0, *) {
+            try await export.export(to: destination, as: .m4a)
+        } else {
+            export.outputURL = destination
             export.outputFileType = .m4a
-            export.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600),
-                duration: CMTime(seconds: min(50, duration - start), preferredTimescale: 600))
             await withCheckedContinuation { continuation in
                 export.exportAsynchronously { continuation.resume() }
             }
             guard export.status == .completed else {
                 throw export.error ?? APIRequestError.internalError("语音分段失败")
             }
+        }
+        try Task.checkCancellation()
+    }
+
+    /// 旧系统分成最多 50 秒的小段；新系统使用完整音频上下文。
+    private static func transcribeApple(file: URL, duration: Double) async throws -> String {
+        if #available(macOS 26.0, *), Speech.SpeechTranscriber.isAvailable {
+            return try await transcribeModern(file: file, duration: duration)
+        }
+        let asset = AVURLAsset(url: file)
+        var texts = [String]()
+        for start in stride(from: 0.0, to: duration, by: 50.0) {
+            try Task.checkCancellation()
+            let chunk = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
+            defer { try? FileManager.default.removeItem(at: chunk) }
+            let range = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600),
+                                    duration: CMTime(seconds: min(50, duration - start), preferredTimescale: 600))
+            try await exportAudio(asset, to: chunk, range: range)
             let text = try await SpeechOperation().run(file: chunk)
             texts.append(text)
         }
@@ -351,13 +367,14 @@ private final class SubtitleProgressWriter: @unchecked Sendable {
 /// 私有目录中的原子文件用于请求/响应，不让正文经过命令行或阻塞日志管道。
 actor SpeechWorker {
     static let shared = SpeechWorker()
-    static let qwen = SpeechWorker(executable: SpeechTranscriber.qwenExecutable)
+    static let qwen = SpeechWorker(executable: SpeechTranscriber.qwenExecutable, timeout: 300)
     struct Input: Codable {
         enum Operation: String, Codable { case prepare, recognize, subtitles }
         let file: URL
         let prompt: String
         var operation: Operation = .recognize
         var startOffset: Double = 0
+        var magpie: Bool? = nil
         var progress: URL? = nil
         var requestID: String? = nil
     }
@@ -402,7 +419,7 @@ actor SpeechWorker {
 
     var waitingRequestCount: Int { requests - (busy ? 1 : 0) }
 
-    func transcribe(file: URL, prompt: String,
+    func transcribe(file: URL, prompt: String, magpie: Bool = false,
                     onProgress: @Sendable (String) async -> Void = { _ in }) async throws -> String {
         beginRequest()
         defer { endRequest() }
@@ -417,7 +434,7 @@ actor SpeechWorker {
         for part in plan.parts {
             try checkGeneration(generation)
             let label = "第 \(part.index + 1)/\(plan.parts.count) 段（\(Int(part.start))–\(Int(part.start + part.duration)) 秒）"
-            let cache = SpeechChunks.resultURL(plan: plan, part: part, prompt: prompt)
+            let cache = SpeechChunks.resultURL(plan: plan, part: part, prompt: prompt, magpie: magpie)
             do {
                 if part.silent {
                     await onProgress("已跳过全零静音：" + label)
@@ -430,7 +447,7 @@ actor SpeechWorker {
                     continue
                 }
                 await onProgress("正在识别：" + label)
-                let result = try await request(Input(file: part.file, prompt: prompt, startOffset: part.start), generation: generation)
+                let result = try await request(Input(file: part.file, prompt: prompt, startOffset: part.start, magpie: magpie), generation: generation)
                 try checkGeneration(generation)
                 guard let text = result.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw APIRequestError.internalError("语音识别返回空文本")
@@ -644,8 +661,8 @@ actor SpeechWorker {
         case .prepare:
             return Output(plan: try SpeechChunks.prepare(file: request.file))
         case .recognize:
-            return Output(text: try await SpeechTranscriber.transcribeLocally(file: request.file,
-                prompt: request.prompt, startOffset: request.startOffset))
+            return Output(text: try await SpeechTranscriber.transcribeLive(file: request.file,
+                prompt: request.prompt, magpie: request.magpie == true))
         case .subtitles:
             #if canImport(WhisperRuntime)
             guard SpeechTranscriber.usesWhisper,

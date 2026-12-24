@@ -34,7 +34,7 @@ bash scripts/install-live.sh
 
 安装位置为 `~/Applications/OpenMac Live.app`。安装脚本会退出并替换已运行的旧版应用，请先完成当前任务。
 
-直播语音可选使用 Qwen3-ASR 1.7B 4bit；安装模型及 Metal 工具链后，再运行安装脚本打包辅助进程。直播语音优先使用已安装的 Qwen，其次为 Whisper，最后回退到系统语音识别。**本地字幕始终使用 Whisper Turbo + Silero VAD**，需要安装对应模型。
+直播语音可选使用 Qwen3-ASR 1.7B 4bit；安装模型及 Metal 工具链后，再运行安装脚本打包辅助进程。当前源码的直播转写支持在 **消息转发** 页勾选 **优先使用 Magpie 听写** 并保存。启用后按 Magpie → 已安装的 Qwen → Apple 顺序尝试。Magpie 可能将音频交给 ChatGPT 云端处理，默认关闭。关闭时走 Qwen → Apple。此功能未包含在 v1.0.0 安装包中。**本地字幕始终使用 Whisper Turbo + Silero VAD**，需要安装对应模型。
 
 模型配置、Qwen 安装和消息接入步骤见 [消息接收、转发与本地字幕指南](LIVE_MESSAGES.md)；开发环境说明见 [DEVELOPMENT.md](DEVELOPMENT.md)。
 

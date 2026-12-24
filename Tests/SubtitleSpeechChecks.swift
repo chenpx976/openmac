@@ -130,7 +130,60 @@ private func checkEnqueueDuringRetirement(file: URL) async throws {
 }
 
 /// 使用测试 runner 的子进程协议检查关闭重入，以及字幕任务与直播任务的取消隔离。
+private func checkMagpieSpeech() async throws {
+    let legacy = try JSONDecoder().decode(LiveConfiguration.self, from: Data(#"{"barkURL":""}"#.utf8))
+    try check(legacy.magpieEnabled != true, "旧配置不能隐式上传直播音频")
+    try check(SpeechTranscriber.profile(magpie: true) != SpeechTranscriber.profile(magpie: false),
+              "Magpie 与本地策略必须隔离缓存")
+    func response(_ request: URLRequest, _ json: String, status: Int = 200) -> (Data, URLResponse) {
+        (Data(json.utf8), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+    }
+    let ready = try await MagpieSpeech.available { request in
+        try check(request.url?.absoluteString == "http://127.0.0.1:3425/v1/models?kind=transcription", "检查听写模型")
+        return response(request, #"{"data":[{"id":"codex/codex-transcribe"}]}"#)
+    }
+    try check(ready, "应识别 Magpie 听写模型")
+    let absent = try await MagpieSpeech.available { response($0, #"{"data":[]}"#) }
+    try check(!absent, "没有听写模型时不得上传音频")
+    let bytes = Data([255, 0, 1, 199])
+    let transcript = try await MagpieSpeech.transcribe(audio: bytes) { request in
+        let body = request.httpBody ?? Data()
+        let fields = String(decoding: body, as: UTF8.self)
+        try check(request.httpMethod == "POST" && request.url?.absoluteString == "http://127.0.0.1:3425/v1/audio/transcriptions"
+                  && request.value(forHTTPHeaderField: "Content-Type")?.hasPrefix("multipart/form-data; boundary=") == true
+                  && fields.contains(MagpieSpeech.model) && fields.contains("audio.m4a") && body.range(of: bytes) != nil
+                  && !fields.contains("prompt"), "听写请求应保留音频，不携带房间术语")
+        return response(request, #"{"text":"  開放時間  "}"#)
+    }
+    try check(transcript == "开放时间", "听写应清除首尾空白和统一简体字形")
+    var calls = [String]()
+    let first = try await LiveSpeechRoute.run(magpie: { calls.append("M"); return "听写" },
+        qwen: { calls.append("Q"); return "本地" }, apple: { calls.append("A"); return "系统" })
+    try check(first == "听写" && calls == ["M"], "听写成功不应重复识别")
+    for (status, json) in [(503, #"{"text":"错误"}"#), (200, "invalid"), (200, #"{"text":" "}"#)] {
+        calls = []
+        let next = try await LiveSpeechRoute.run(magpie: {
+            calls.append("M")
+            return try await MagpieSpeech.transcribe(audio: bytes) { response($0, json, status: status) }
+        }, qwen: { calls.append("Q"); return "本地" }, apple: { calls.append("A"); return "系统" })
+        try check(next == "本地" && calls == ["M", "Q"], "HTTP 错误、无效响应或空白正文应回退 Qwen")
+    }
+    let fallback = try await LiveSpeechRoute.run(magpie: { throw URLError(.timedOut) },
+        qwen: { throw URLError(.cannotDecodeContentData) }, apple: { "系统" })
+    try check(fallback == "系统", "前两个引擎失败应转交 Apple")
+    let onlyApple = try await LiveSpeechRoute.run(magpie: nil, qwen: nil, apple: { "系统" })
+    try check(onlyApple == "系统", "关闭 Magpie 且未安装 Qwen 时直接调用 Apple")
+    calls = []
+    do {
+        _ = try await LiveSpeechRoute.run(magpie: { throw URLError(.cancelled) },
+            qwen: { calls.append("Q"); return "本地" }, apple: { calls.append("A"); return "系统" })
+        try check(false, "不能吞掉取消")
+    } catch is CancellationError {}
+    try check(calls.isEmpty, "取消后不得继续识别")
+}
+
 func checkSubtitleSpeech(directory: URL) async throws {
+    try await checkMagpieSpeech()
     let folder = directory.appendingPathComponent("subtitle-speech-checks")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     let file = folder.appendingPathComponent("source")

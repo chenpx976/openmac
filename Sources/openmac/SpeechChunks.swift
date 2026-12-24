@@ -166,8 +166,8 @@ enum SpeechChunks {
         return plan
     }
 
-    static func resultURL(plan: Plan, part: Part, prompt: String) -> URL {
-        let profile = "\(version):speech-v\(LivePipeline.speechVersion):\(SpeechTranscriber.engineName):\(prompt)"
+    static func resultURL(plan: Plan, part: Part, prompt: String, magpie: Bool = false) -> URL {
+        let profile = "\(version):speech-v\(LivePipeline.speechVersion):\(SpeechTranscriber.profile(magpie: magpie)):\(prompt)"
         return plan.directory.appendingPathComponent("result-\(digest(Data(profile.utf8)))-\(part.index).json")
     }
 }

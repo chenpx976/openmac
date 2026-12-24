@@ -6,6 +6,7 @@ import NaturalLanguage
 struct LiveConfiguration: Codable {
     var barkURL = ""
     var speechPrompt: String? = nil
+    var magpieEnabled: Bool? = nil
 
     static let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("OpenMacLive", isDirectory: true)
@@ -326,9 +327,9 @@ actor LivePipeline {
         SpeechVocabulary.prompt(manual: config?.speechPrompt ?? "", messages: state.jobs.filter { $0.room == room }.map(\.message))
     }
 
-    private static func speechProfile(_ prompt: String) -> String {
+    private static func speechProfile(_ prompt: String, magpie: Bool) -> String {
         let hash = SHA256.hash(data: Data(prompt.utf8)).map { String(format: "%02x", $0) }.joined()
-        return "speech-v\(speechVersion):\(SpeechTranscriber.engineName):\(hash)"
+        return "speech-v\(speechVersion):\(SpeechTranscriber.profile(magpie: magpie)):\(hash)"
     }
 
     /// 页面回显只读取现有结果，不能借用会迁移缓存、重新入队的导出接口。
@@ -378,7 +379,7 @@ actor LivePipeline {
         }
         let room = "\(request.appId):\(request.aliveId):\(request.roomId)"
         let ids = Set(request.commentIds)
-        let profile = Self.speechProfile(speechPrompt(room: room))
+        let profile = Self.speechProfile(speechPrompt(room: room), magpie: config?.magpieEnabled == true)
         let outdated = Set(state.jobs.filter {
             $0.room == room && ids.contains($0.message.comment_id) && $0.result != nil
                 && (($0.message.content_type == 3 && (($0.recognitionVersion ?? 0) < Self.speechVersion || $0.speechProfile != profile))
@@ -502,7 +503,7 @@ actor LivePipeline {
         if let startupError { return startupError }
         let waiting = state.jobs.filter { $0.result == nil }.count
         let sending = state.outbox.filter { !$0.sent }.count
-        return "语音：\(SpeechTranscriber.engineName)；待识别 \(waiting) 条，待推送 \(sending) 条通知" +
+        return "语音顺序：\(SpeechTranscriber.engineName(magpie: config?.magpieEnabled == true))；待识别 \(waiting) 条，待推送 \(sending) 条通知" +
             (config?.barkURL.isEmpty != false ? "；尚未配置 Bark" : "") +
             (activeJob.map { "；正在处理 \($0.id)，阶段：\(activeStage)，已用时 \(Int(Date().timeIntervalSince($0.started))) 秒" } ?? "") +
             (lastError.isEmpty ? "" : "；\(lastError)")
@@ -562,9 +563,10 @@ actor LivePipeline {
                     activeStage = ""
                 }
                 let prompt = speechPrompt(room: job.room)
-                let profile = Self.speechProfile(prompt)
+                let magpie = config?.magpieEnabled == true
+                let profile = Self.speechProfile(prompt, magpie: magpie)
                 do {
-                    let text = try await render(job.message, mediaFiles: job.mediaFiles ?? [:], speechPrompt: prompt)
+                    let text = try await render(job.message, mediaFiles: job.mediaFiles ?? [:], speechPrompt: prompt, magpie: magpie)
                     try transaction { next in
                         guard let index = next.jobs.firstIndex(where: { $0.key == job.key }) else { return }
                         next.jobs[index].result = text
@@ -614,7 +616,7 @@ actor LivePipeline {
         } catch { lastError = error.localizedDescription }
     }
 
-    private func render(_ message: LiveMessage, mediaFiles: [String: String], speechPrompt: String) async throws -> String {
+    private func render(_ message: LiveMessage, mediaFiles: [String: String], speechPrompt: String, magpie: Bool) async throws -> String {
         var parts = [String]()
         switch message.content_type {
         case 0: parts.append(message.org_msg_content)
@@ -627,7 +629,7 @@ actor LivePipeline {
             guard let audio = message.more_info?["url"]?.string else {
                 throw APIRequestError.badRequest("语音消息缺少 URL")
             }
-            let speech = try await recognize(url: Self.mediaURL(audio), speech: true, mediaFiles: mediaFiles, prompt: speechPrompt)
+            let speech = try await recognize(url: Self.mediaURL(audio), speech: true, mediaFiles: mediaFiles, prompt: speechPrompt, magpie: magpie)
             parts.append("【语音转写】\n\n" + SpeechTextLayout.paragraphs(speech))
             if let picture = message.more_info?["target_ppt"]?["pic_url"]?.string {
                 parts.append("【关联课件 OCR】\n" + (try await recognize(url: Self.mediaURL(picture), speech: false, mediaFiles: mediaFiles)))
@@ -640,9 +642,9 @@ actor LivePipeline {
         return "[\(format.string(from: Date(timeIntervalSince1970: message.created_timestamp)))] \(name)\n" + parts.joined(separator: "\n\n")
     }
 
-    private func recognize(url: URL, speech: Bool, mediaFiles: [String: String], prompt: String = "") async throws -> String {
+    private func recognize(url: URL, speech: Bool, mediaFiles: [String: String], prompt: String = "", magpie: Bool = false) async throws -> String {
         let stored = mediaFiles[url.absoluteString]
-        let key = "\(speech ? Self.speechProfile(prompt) : "ocr-zh-v2"):\(stored ?? url.absoluteString)"
+        let key = "\(speech ? Self.speechProfile(prompt, magpie: magpie) : "ocr-zh-v2"):\(stored ?? url.absoluteString)"
         if let cached = state.cache[key], !speech || !cached.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return cached
         }
@@ -661,7 +663,7 @@ actor LivePipeline {
             defer { try? FileManager.default.removeItem(at: file) }
             if let transcribe { text = try await transcribe(file).trimmingCharacters(in: .whitespacesAndNewlines) }
             else {
-                text = try await SpeechTranscriber.transcribe(file: file, prompt: prompt) { stage in
+                text = try await SpeechTranscriber.transcribe(file: file, prompt: prompt, magpie: magpie) { stage in
                     await self.updateSpeechStage(stage)
                 }.trimmingCharacters(in: .whitespacesAndNewlines)
             }
